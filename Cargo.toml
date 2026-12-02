@@ -3,24 +3,36 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT"
 publish = false
 
 [workspace.dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["json", "query"] }
 base64 = "0.23.1"
 bytes = "1.12.1"
+chrono = { version = "0.4.45", default-features = false }
+cookie = "0.18.2"
+getrandom = "0.4.3"
 http = "1.5.0"
 http-body = "1.0.1"
 http-body-util = "0.1.5"
+openidconnect = { version = "4.1.0", default-features = false }
+password-auth = "2.0.0"
 percent-encoding = "2.3.2"
+reqwest = "0.13.5"
 rmcp = { version = "3.9.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+sha2 = "0.11.1"
+sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "sqlite", "migrate"] }
 thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["sync", "rt"] }
 tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1.44"
+url = "2.5.8"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

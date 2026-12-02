@@ -76,6 +76,12 @@ pub struct Tool {
     destructive: bool,
 }
 
+#[derive(Clone, Copy)]
+enum CheckSource<'a> {
+    OperationId(&'a str),
+    ExplicitPath(&'a str),
+}
+
 impl Catalog {
     /// Builds a catalog from an `OpenAPI` JSON document and the `operationId` of
     /// a parameterless `GET` operation that returns 2xx for accepted
@@ -87,6 +93,34 @@ impl Catalog {
     /// no operations carry [`TAG`], or a tagged operation uses an unsupported
     /// shape.
     pub fn from_openapi(document: &str, check: &str) -> Result<Self, CatalogError> {
+        Self::parse_openapi(document, CheckSource::OperationId(check))
+    }
+
+    /// Builds a catalog from an `OpenAPI` JSON document using an explicit `GET`
+    /// check path (for example `"/auth/account"` when authentication routes are
+    /// mounted outside the OpenAPI contract).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `document` is invalid JSON, `check_path` is not a
+    /// valid non-templated URI path, no operations carry [`TAG`], or a tagged
+    /// operation uses an unsupported shape.
+    pub fn from_openapi_with_check_path(
+        document: &str,
+        check_path: &str,
+    ) -> Result<Self, CatalogError> {
+        if check_path.is_empty()
+            || !check_path.starts_with('/')
+            || check_path.contains('{')
+            || check_path.contains('}')
+            || Uri::try_from(check_path).is_err()
+        {
+            return Err(CatalogError::NoCheck(check_path.to_owned()));
+        }
+        Self::parse_openapi(document, CheckSource::ExplicitPath(check_path))
+    }
+
+    fn parse_openapi(document: &str, check_source: CheckSource<'_>) -> Result<Self, CatalogError> {
         let document: Value = serde_json::from_str(document)?;
         let schemas = document
             .pointer("/components/schemas")
@@ -95,7 +129,10 @@ impl Catalog {
             .unwrap_or_default();
 
         let mut tools = Vec::new();
-        let mut check_path = None;
+        let mut check_path = match check_source {
+            CheckSource::ExplicitPath(path) => Some(path.to_owned()),
+            CheckSource::OperationId(_) => None,
+        };
         for (path, item) in document
             .get("paths")
             .and_then(Value::as_object)
@@ -110,7 +147,8 @@ impl Catalog {
                 let Some(operation) = item.get(method) else {
                     continue;
                 };
-                if method == "get"
+                if let CheckSource::OperationId(check) = check_source
+                    && method == "get"
                     && operation.get("operationId").and_then(Value::as_str) == Some(check)
                     && !has_item_parameters
                     && operation
@@ -139,7 +177,11 @@ impl Catalog {
             }
         }
 
-        let check = check_path.ok_or_else(|| CatalogError::NoCheck(check.to_owned()))?;
+        let check = check_path.ok_or_else(|| match check_source {
+            CheckSource::OperationId(id) | CheckSource::ExplicitPath(id) => {
+                CatalogError::NoCheck(id.to_owned())
+            }
+        })?;
         if tools.is_empty() {
             return Err(CatalogError::Empty);
         }
@@ -889,14 +931,44 @@ mod tests {
                 .contains("#/components")
         );
 
-        let mut broken: Value = serde_json::from_str(&doc).unwrap();
-        broken["components"]["schemas"]
-            .as_object_mut()
-            .unwrap()
-            .remove("Inner");
+        let broken = {
+            let mut broken: Value = serde_json::from_str(&doc).unwrap();
+            broken["components"]["schemas"]
+                .as_object_mut()
+                .unwrap()
+                .remove("Inner");
+            broken.to_string()
+        };
         assert!(matches!(
-            Catalog::from_openapi(&broken.to_string(), "WhoAmI"),
+            Catalog::from_openapi(&broken, "WhoAmI"),
             Err(CatalogError::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn explicit_check_path_works_without_check_operation_in_openapi() {
+        let doc = json!({
+            "paths": {
+                "/things": {
+                    "get": {
+                        "operationId": "ListThings",
+                        "description": "Lists things.",
+                        "tags": ["mcp"]
+                    }
+                }
+            }
+        })
+        .to_string();
+        let catalog = Catalog::from_openapi_with_check_path(&doc, "/auth/account").unwrap();
+        assert_eq!(catalog.check, "/auth/account");
+        assert_eq!(catalog.tools().len(), 1);
+        assert!(matches!(
+            Catalog::from_openapi_with_check_path(&doc, "/auth/{id}"),
+            Err(CatalogError::NoCheck(_))
+        ));
+        assert!(matches!(
+            Catalog::from_openapi_with_check_path(&doc, "relative"),
+            Err(CatalogError::NoCheck(_))
         ));
     }
 }

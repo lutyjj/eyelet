@@ -49,13 +49,26 @@
     in
     {
       checks = forAllSystems (
-        { craneLib, ... }:
+        { pkgs, craneLib, ... }:
         let
+          fs = lib.fileset;
+          src = fs.toSource {
+            root = ./.;
+            fileset = fs.unions [
+              ./Cargo.toml
+              ./Cargo.lock
+              ./clippy.toml
+              ./crates
+            ];
+          };
           commonArgs = {
             pname = "loom";
-            version = "0.1.0";
+            version = "0.2.0";
             strictDeps = true;
-            src = craneLib.cleanCargoSource ./.;
+            inherit src;
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ pkgs.sqlite ];
+            env.LIBSQLITE3_SYS_USE_PKG_CONFIG = "1";
           };
           cargoArtifacts = craneLib.buildDepsOnly commonArgs;
         in
@@ -86,7 +99,13 @@
         { pkgs, toolchain, ... }:
         {
           default = pkgs.mkShell {
-            packages = [ toolchain ];
+            packages = [
+              toolchain
+              pkgs.pkg-config
+              pkgs.sqlite
+              pkgs.nodejs_24
+              pkgs.pnpm
+            ];
           };
         }
       );
