@@ -1,5 +1,5 @@
 {
-  description = "Shared MCP and auth libraries for Smithy-backed Rust and React apps";
+  description = "Shared MCP and auth libraries for Smithy-backed Rust apps";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -103,8 +103,6 @@
               toolchain
               pkgs.pkg-config
               pkgs.sqlite
-              pkgs.nodejs_24
-              pkgs.pnpm
             ];
           };
         }
