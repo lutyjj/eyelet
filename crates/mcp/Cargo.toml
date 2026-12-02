@@ -1,0 +1,29 @@
+[package]
+name = "loom-mcp"
+description = "A stateless Streamable HTTP MCP endpoint derived from an OpenAPI document and dispatched in-process to a Tower service."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+percent-encoding.workspace = true
+# Official MCP SDK for protocol negotiation and Streamable HTTP transport.
+# Stateless JSON responses only: each tool is one request and one response.
+rmcp.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tower.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[lints]
+workspace = true
