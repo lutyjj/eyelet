@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.4.0](https://github.com/lutyjj/eyelet/compare/v0.3.0...v0.4.0) (2026-12-24)
+
+
+### ⚠ BREAKING CHANGES
+
+* **mcp:** `Api::from_body_service` is `Api::new`. The former `Api::new`, for a service that already spoke `Bytes`, is gone.
+* **auth:** Tokens have no scopes, and a `Caller` holds only its account:
+    * `POST /tokens` refuses `scopes`, and no token has them in an answer
+    * An app drops the column with `ALTER TABLE access_tokens DROP COLUMN scopes;`, or leaves it, as nothing writes it
+    * `Credential`, `Caller::credential` and `Caller::is_session` are gone
+
+### Features
+
+* **auth:** drop token scopes ([d3d55cf](https://github.com/lutyjj/eyelet/commit/d3d55cfb77cce032e8127f165980fec61100053c))
+* **auth:** log accounts created and tokens created and revoked ([0d31785](https://github.com/lutyjj/eyelet/commit/0d31785a37c8b475eb878d9adb0145a54a0da660))
+
+
+### Bug Fixes
+
+* **auth:** refuse a token request with an unknown field ([0a61a05](https://github.com/lutyjj/eyelet/commit/0a61a05e65fd7e03dc70644568d71a54156acd9c))
+
+
+### Code Refactoring
+
+* **mcp:** give Api one constructor ([c250110](https://github.com/lutyjj/eyelet/commit/c250110c346179fc02bc3815e8bfe2c5e96474b3))
+
 ## [0.3.0](https://github.com/lutyjj/eyelet/compare/v0.2.0...v0.3.0) (2026-12-24)
 
 
