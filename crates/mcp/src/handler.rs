@@ -21,8 +21,12 @@ use crate::catalog::{Catalog, Tool};
 /// Default cap on text returned from one tool call.
 pub const DEFAULT_MAX_TEXT_BYTES: usize = 256 * 1024;
 
-/// Default TTL hint for `tools/list` caching.
-pub const DEFAULT_LIST_TTL_MS: u64 = 5 * 60 * 1000;
+/// The largest image returned from one tool call.
+const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+
+/// How long a client may keep the list of tools, which changes only with the
+/// server's build.
+const LIST_TTL_MS: u64 = 5 * 60 * 1000;
 
 #[derive(Clone)]
 pub(crate) struct HandlerConfig {
@@ -30,9 +34,6 @@ pub(crate) struct HandlerConfig {
     pub(crate) server_version: String,
     pub(crate) instructions: Option<String>,
     pub(crate) max_text_bytes: usize,
-    pub(crate) list_ttl_ms: u64,
-    pub(crate) open_world: Option<bool>,
-    pub(crate) explicit_non_destructive: bool,
 }
 
 #[derive(Clone)]
@@ -42,24 +43,20 @@ pub(crate) struct Tools {
     pub(crate) config: Arc<HandlerConfig>,
 }
 
-fn descriptor(tool: &Tool, config: &HandlerConfig) -> Descriptor {
+fn descriptor(tool: &Tool) -> Descriptor {
     let mut descriptor = Descriptor::new(
         tool.name.clone(),
         tool.description.clone(),
         tool.input_schema.clone(),
     );
-    let mut annotations = ToolAnnotations::new()
-        .read_only(tool.read_only())
-        .idempotent(tool.idempotent());
-    if tool.destructive() {
-        annotations = annotations.destructive(true);
-    } else if config.explicit_non_destructive {
-        annotations = annotations.destructive(false);
-    }
-    if let Some(open_world) = config.open_world {
-        annotations = annotations.open_world(open_world);
-    }
-    descriptor.annotations = Some(annotations);
+    // Every hint is said, since a client takes a missing one for the worst case.
+    descriptor.annotations = Some(
+        ToolAnnotations::new()
+            .read_only(tool.read_only())
+            .idempotent(tool.idempotent())
+            .destructive(tool.destructive())
+            .open_world(tool.open_world()),
+    );
     descriptor
 }
 
@@ -92,13 +89,9 @@ impl ServerHandler for Tools {
     ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
         // Private because the endpoint requires a bearer token.
         std::future::ready(Ok(ListToolsResult::with_all_items(
-            self.catalog
-                .tools()
-                .iter()
-                .map(|tool| descriptor(tool, &self.config))
-                .collect(),
+            self.catalog.tools().iter().map(descriptor).collect(),
         )
-        .with_ttl_ms(self.config.list_ttl_ms)
+        .with_ttl_ms(LIST_TTL_MS)
         .with_cache_scope(CacheScope::Private)))
     }
 
@@ -141,9 +134,13 @@ fn answer(tool: &Tool, response: Response<Bytes>, max_text_bytes: usize) -> Call
         .unwrap_or_default();
     let body = response.into_body();
     if !status.is_success() {
-        return failure(format!("HTTP {status}: {}", String::from_utf8_lossy(&body)));
+        let shown = &body[..body.len().min(max_text_bytes)];
+        return failure(format!("HTTP {status}: {}", String::from_utf8_lossy(shown)));
     }
     if mime.starts_with("image/") {
+        if body.len() > MAX_IMAGE_BYTES {
+            return too_large(tool, MAX_IMAGE_BYTES);
+        }
         return CallToolResult::success(vec![ContentBlock::image(STANDARD.encode(&body), mime)])
             .into();
     }
@@ -163,6 +160,9 @@ fn answer(tool: &Tool, response: Response<Bytes>, max_text_bytes: usize) -> Call
                 .and_then(|encoded| STANDARD.decode(encoded).ok())
                 .and_then(|bytes| image_type(&bytes).map(|mime| (bytes, mime)));
             if let Some((bytes, mime)) = image {
+                if bytes.len() > MAX_IMAGE_BYTES {
+                    return too_large(tool, MAX_IMAGE_BYTES);
+                }
                 members.remove(name);
                 content.push(ContentBlock::image(STANDARD.encode(bytes), mime));
             }
@@ -170,20 +170,22 @@ fn answer(tool: &Tool, response: Response<Bytes>, max_text_bytes: usize) -> Call
         text = Bytes::from(serde_json::to_vec(&members).expect("a JSON object serializes"));
     }
     if text.len() > max_text_bytes {
-        // A write already succeeded, so report completion rather than asking
-        // the caller to retry and duplicate the write.
-        if tool.method != Method::GET {
-            return CallToolResult::success(vec![ContentBlock::text(format!(
-                "Done. The answer is over {max_text_bytes} bytes and is left out."
-            ))])
-            .into();
-        }
-        return failure(format!(
-            "the answer is over {max_text_bytes} bytes; ask for less"
-        ));
+        return too_large(tool, max_text_bytes);
     }
     content.insert(0, ContentBlock::text(String::from_utf8_lossy(&text)));
     CallToolResult::success(content).into()
+}
+
+/// Says that an answer is over `limit` bytes. A write has already succeeded, so it
+/// is reported done rather than failed, which would ask the caller to repeat it.
+fn too_large(tool: &Tool, limit: usize) -> CallToolResponse {
+    if tool.method == Method::GET {
+        return failure(format!("the answer is over {limit} bytes; ask for less"));
+    }
+    CallToolResult::success(vec![ContentBlock::text(format!(
+        "Done. The answer is over {limit} bytes and is left out."
+    ))])
+    .into()
 }
 
 fn image_type(bytes: &[u8]) -> Option<&'static str> {
@@ -241,6 +243,30 @@ mod tests {
         assert!(text.starts_with("Done."), "{text}");
 
         let (failed, text) = outcome(answer(catalog.get("ReadThing").unwrap(), big, cap));
+        assert!(failed);
+        assert!(text.ends_with("ask for less"), "{text}");
+    }
+
+    #[test]
+    fn a_long_error_is_cut_and_a_huge_image_left_out() {
+        let catalog = test_catalog();
+        let tool = catalog.get("ReadThing").unwrap();
+        let error = Response::builder()
+            .status(500)
+            .body(Bytes::from("e".repeat(1000)))
+            .unwrap();
+        let (failed, text) = outcome(answer(tool, error, 64));
+        assert!(failed);
+        assert_eq!(
+            text.matches('e').count(),
+            64 + "Internal Server Error".matches('e').count()
+        );
+
+        let image = Response::builder()
+            .header(header::CONTENT_TYPE, "image/png")
+            .body(Bytes::from(vec![0; MAX_IMAGE_BYTES + 1]))
+            .unwrap();
+        let (failed, text) = outcome(answer(tool, image, 64));
         assert!(failed);
         assert!(text.ends_with("ask for less"), "{text}");
     }

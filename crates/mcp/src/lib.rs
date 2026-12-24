@@ -1,9 +1,27 @@
-//! A stateless Streamable HTTP MCP endpoint derived from an `OpenAPI` document.
+//! An MCP endpoint for a server that has an `OpenAPI` document: the operations
+//! tagged `mcp` are its tools, and a tool call is a request to the API in the
+//! same process.
 //!
-//! Operations tagged [`TAG`] become MCP tools automatically. Tool calls are
-//! dispatched in-process to an [`Api`] Tower service carrying only the caller's
-//! `Authorization` header (cookies are never forwarded), so the API's own auth
-//! and authorization rules remain the single source of truth.
+//! A call carries the caller's `Authorization` and nothing else of its request,
+//! so the API decides who is asking and what they may do, as it does for any
+//! program. Cookies never cross, so only a token opens the endpoint.
+//!
+//! ```no_run
+//! use axum::routing::get;
+//! use axum::{Router, body::Body};
+//! use eyelet_mcp::{Api, Catalog, CatalogError, Endpoint};
+//!
+//! # fn app(openapi: &str) -> Result<Router, CatalogError> {
+//! let api = Router::new()
+//!     .route("/me", get(|| async { "..." }))
+//!     .route("/items/{id}", get(|| async { "..." }));
+//! // `GetMe` answers 2xx for exactly the credentials the API accepts.
+//! let catalog = Catalog::from_openapi(openapi, "GetMe")?;
+//! let calls = Api::from_body_service(api.clone(), Body::from);
+//! let mcp = Endpoint::builder(catalog, calls, "demo", "1.0.0").build();
+//! Ok(api.route_service("/mcp", mcp))
+//! # }
+//! ```
 
 mod catalog;
 mod handler;
@@ -25,13 +43,12 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use tower::util::BoxCloneService;
 use tower::{Service, ServiceExt, service_fn};
 
-pub use catalog::{Catalog, CatalogError, DESTRUCTIVE, TAG, Tool, WITHOUT};
-pub use handler::{DEFAULT_LIST_TTL_MS, DEFAULT_MAX_TEXT_BYTES};
+pub use catalog::{Catalog, CatalogError};
 
-use handler::{HandlerConfig, Tools};
+use handler::{DEFAULT_MAX_TEXT_BYTES, HandlerConfig, Tools};
 
 /// Default cap on incoming MCP request bodies.
-pub const DEFAULT_MAX_REQUEST_BYTES: usize = 512 * 1024;
+const DEFAULT_MAX_REQUEST_BYTES: usize = 512 * 1024;
 
 type Boxed = BoxCloneService<Request<Bytes>, Response<Bytes>, Infallible>;
 
@@ -112,21 +129,9 @@ pub struct EndpointBuilder {
     instructions: Option<String>,
     max_request_bytes: usize,
     max_text_bytes: usize,
-    list_ttl_ms: u64,
-    open_world: Option<bool>,
-    explicit_non_destructive: bool,
 }
 
 impl EndpointBuilder {
-    /// Sets the MCP server implementation name and version reported on
-    /// `initialize`.
-    #[must_use]
-    pub fn server_info(mut self, name: impl Into<String>, version: impl Into<String>) -> Self {
-        self.server_name = name.into();
-        self.server_version = version.into();
-        self
-    }
-
     /// Overrides the instructions derived from `OpenAPI` `/info/description`.
     #[must_use]
     pub fn instructions(mut self, instructions: impl Into<String>) -> Self {
@@ -134,40 +139,17 @@ impl EndpointBuilder {
         self
     }
 
-    /// Sets the maximum accepted MCP HTTP request body size in bytes.
+    /// Sets the largest request the endpoint reads, in bytes, instead of 512 KiB.
     #[must_use]
     pub fn max_request_bytes(mut self, bytes: usize) -> Self {
         self.max_request_bytes = bytes;
         self
     }
 
-    /// Sets the maximum text response size returned for one tool call.
+    /// Sets the most text one tool call returns, in bytes, instead of 256 KiB.
     #[must_use]
     pub fn max_text_bytes(mut self, bytes: usize) -> Self {
         self.max_text_bytes = bytes;
-        self
-    }
-
-    /// Sets the `ttl_ms` cache hint attached to `tools/list`.
-    #[must_use]
-    pub fn list_ttl_ms(mut self, ms: u64) -> Self {
-        self.list_ttl_ms = ms;
-        self
-    }
-
-    /// Sets the `openWorldHint` annotation on every tool descriptor.
-    #[must_use]
-    pub fn open_world(mut self, open_world: bool) -> Self {
-        self.open_world = Some(open_world);
-        self
-    }
-
-    /// When enabled, tools that are not `DELETE` and do not carry
-    /// [`DESTRUCTIVE`] explicitly advertise `destructiveHint: false` instead of
-    /// leaving the hint unset.
-    #[must_use]
-    pub fn explicit_non_destructive(mut self, enabled: bool) -> Self {
-        self.explicit_non_destructive = enabled;
         self
     }
 
@@ -179,17 +161,15 @@ impl EndpointBuilder {
             server_version: self.server_version,
             instructions: self.instructions,
             max_text_bytes: self.max_text_bytes,
-            list_ttl_ms: self.list_ttl_ms,
-            open_world: self.open_world,
-            explicit_non_destructive: self.explicit_non_destructive,
         });
         let tools = Tools {
             catalog: Arc::clone(&catalog),
             api: self.api.clone(),
             config,
         };
-        // Stateless JSON responses. Any `Host` is accepted because bearer auth
-        // blocks cross-origin browser requests without credentials.
+        // Stateless JSON responses. Any `Host` is accepted: the guard against DNS
+        // rebinding protects servers a page can reach without a credential, and
+        // `call` lets no request without one in.
         let transport_config = StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)
             .with_json_response(true)
@@ -216,41 +196,46 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    /// Creates an [`EndpointBuilder`] with default limits and metadata.
+    /// An endpoint over `api` for the tools of `catalog`, with default limits. The
+    /// name and version are the app's own, which the server gives its clients.
     #[must_use]
-    pub fn builder(catalog: Catalog, api: Api) -> EndpointBuilder {
+    pub fn builder(
+        catalog: Catalog,
+        api: Api,
+        name: impl Into<String>,
+        version: impl Into<String>,
+    ) -> EndpointBuilder {
         EndpointBuilder {
             catalog,
             api,
-            server_name: env!("CARGO_PKG_NAME").to_owned(),
-            server_version: env!("CARGO_PKG_VERSION").to_owned(),
+            server_name: name.into(),
+            server_version: version.into(),
             instructions: None,
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
             max_text_bytes: DEFAULT_MAX_TEXT_BYTES,
-            list_ttl_ms: DEFAULT_LIST_TTL_MS,
-            open_world: None,
-            explicit_non_destructive: false,
         }
     }
 
-    /// Creates an endpoint with default configuration.
-    #[must_use]
-    pub fn new(catalog: Catalog, api: Api) -> Self {
-        Self::builder(catalog, api).build()
-    }
-
-    /// Probes the API's configured check operation using only `Authorization`.
-    async fn check(&self, authorization: Option<HeaderValue>) -> Response<Bytes> {
-        let mut check = Request::get(self.catalog.check.as_str())
+    /// The API's answer to the check operation with this credential.
+    async fn check(&self, authorization: HeaderValue) -> Response<Bytes> {
+        let check = Request::get(self.catalog.check.as_str())
+            .header(header::AUTHORIZATION, authorization)
             .body(Bytes::new())
             .expect("a path from the OpenAPI document is a valid URI");
-        if let Some(authorization) = authorization {
-            check
-                .headers_mut()
-                .insert(header::AUTHORIZATION, authorization);
-        }
         self.api.call(check).await
     }
+}
+
+fn no_credential() -> Response<Bytes> {
+    let mut response = Response::new(Bytes::from_static(
+        br#"{"message":"Send a token as Authorization: Bearer."}"#,
+    ));
+    *response.status_mut() = StatusCode::UNAUTHORIZED;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
 }
 
 type Answer = Response<BoxBody<Bytes, Infallible>>;
@@ -272,10 +257,15 @@ where
     fn call(&mut self, request: Request<B>) -> Self::Future {
         let endpoint = self.clone();
         Box::pin(async move {
-            // Reject unauthenticated or unauthorized callers upfront before MCP
-            // protocol handling. Cookies never cross into `check`.
+            // No credential, no entry, whatever the API answers without one: a page
+            // in a browser that reaches this address has none to send. Any other
+            // caller the API refuses goes no further than its answer.
             let authorization = request.headers().get(header::AUTHORIZATION).cloned();
-            let mut check = endpoint.check(authorization).await;
+            let mut check = if let Some(authorization) = authorization {
+                endpoint.check(authorization).await
+            } else {
+                no_credential()
+            };
             if !check.status().is_success() {
                 if check.status() == StatusCode::FORBIDDEN {
                     *check.status_mut() = StatusCode::UNAUTHORIZED;
@@ -359,6 +349,10 @@ mod tests {
         }))
     }
 
+    fn fixture(catalog: Catalog, reject_status: StatusCode) -> EndpointBuilder {
+        Endpoint::builder(catalog, stub_api(reject_status), "fixture", "1.0.0")
+    }
+
     async fn post_mcp(
         endpoint: &Endpoint,
         auth: Option<&str>,
@@ -406,7 +400,7 @@ mod tests {
         let catalog = Catalog::from_openapi(&fixture_openapi(), "GetMe").unwrap();
 
         // API returning 401 with custom WWW-Authenticate preserves it verbatim.
-        let endpoint = Endpoint::new(catalog.clone(), stub_api(StatusCode::UNAUTHORIZED));
+        let endpoint = fixture(catalog.clone(), StatusCode::UNAUTHORIZED).build();
         let response = post_mcp(
             &endpoint,
             Some("Bearer wrong"),
@@ -423,10 +417,10 @@ mod tests {
 
         // API returning 403 without WWW-Authenticate is normalized to 401 Bearer,
         // and cookies are never forwarded to the check operation.
-        let endpoint = Endpoint::new(catalog, stub_api(StatusCode::FORBIDDEN));
+        let endpoint = fixture(catalog, StatusCode::FORBIDDEN).build();
         let response = post_mcp(
             &endpoint,
-            None,
+            Some("Bearer wrong"),
             Some("session=secret"),
             "tools/list",
             json!({}),
@@ -439,10 +433,7 @@ mod tests {
     #[tokio::test]
     async fn lists_and_calls_tools_in_process() {
         let catalog = Catalog::from_openapi(&fixture_openapi(), "GetMe").unwrap();
-        let endpoint = Endpoint::builder(catalog, stub_api(StatusCode::UNAUTHORIZED))
-            .server_info("fixture", "1.0.0")
-            .open_world(false)
-            .build();
+        let endpoint = fixture(catalog, StatusCode::UNAUTHORIZED).build();
 
         let list = post_mcp(
             &endpoint,
@@ -527,10 +518,8 @@ mod tests {
             .await;
         assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
-        let endpoint = Endpoint::builder(catalog, api)
-            .server_info("custom", "2.0.0")
+        let endpoint = Endpoint::builder(catalog, api, "custom", "2.0.0")
             .instructions("Custom instructions.")
-            .explicit_non_destructive(true)
             .max_request_bytes(64 * 1024)
             .build();
         let list = post_mcp(
@@ -543,9 +532,19 @@ mod tests {
         .await;
         let list_json: Value = serde_json::from_slice(list.body()).unwrap();
         assert_eq!(
-            list_json["result"]["tools"][0]["annotations"]["destructiveHint"],
-            false
+            list_json["result"]["tools"][0]["annotations"],
+            json!({
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            })
         );
+
+        // This API answers its check without a credential; the endpoint does not.
+        let anonymous = post_mcp(&endpoint, None, None, "tools/list", json!({})).await;
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(anonymous.headers()[header::WWW_AUTHENTICATE], "Bearer");
     }
 
     struct FailingBody;

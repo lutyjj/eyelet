@@ -1,6 +1,6 @@
 [package]
 name = "eyelet-mcp"
-description = "A stateless Streamable HTTP MCP endpoint derived from an OpenAPI document and dispatched in-process to a Tower service."
+description = "An MCP endpoint for a server with an OpenAPI document: tagged operations are its tools, called in the same process."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -23,7 +23,8 @@ tower.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt"] }
+axum.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
 workspace = true

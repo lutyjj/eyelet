@@ -13,15 +13,19 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Map, Value};
 
 /// The tag an `OpenAPI` operation carries to be exposed as an MCP tool.
-pub const TAG: &str = "mcp";
+const TAG: &str = "mcp";
 
 /// Prefix of a tag that withholds one optional input member from a tool, as in
 /// `mcp-without:scope`.
-pub const WITHOUT: &str = "mcp-without:";
+const WITHOUT: &str = "mcp-without:";
 
-/// Tag that marks a non-`DELETE` operation (such as a batch deletion or merge)
-/// as destructive in MCP tool annotations.
-pub const DESTRUCTIVE: &str = "mcp-destructive";
+/// Tag that marks a `POST` as destructive, such as a batch deletion or a merge.
+/// Any `DELETE`, `PUT` or `PATCH` is, since it removes or overwrites something.
+const DESTRUCTIVE: &str = "mcp-destructive";
+
+/// Tag that marks an operation whose work reaches past the API, such as one that
+/// fetches an address its caller names.
+const OPEN_WORLD: &str = "mcp-open-world";
 
 const SCHEMAS: &str = "#/components/schemas/";
 const METHODS: [&str; 5] = ["get", "put", "post", "delete", "patch"];
@@ -54,7 +58,7 @@ pub enum CatalogError {
 pub struct Catalog {
     /// API description from `/info/description`, used as default MCP
     /// instructions unless overridden on [`crate::EndpointBuilder`].
-    pub instructions: Option<String>,
+    pub(crate) instructions: Option<String>,
     /// Path of the parameterless GET operation used to validate credentials.
     pub(crate) check: String,
     tools: Vec<Tool>,
@@ -62,11 +66,11 @@ pub struct Catalog {
 
 /// One MCP tool derived from a single `OpenAPI` operation.
 #[derive(Debug, Clone)]
-pub struct Tool {
-    pub name: String,
-    pub description: String,
-    pub input_schema: Map<String, Value>,
-    pub method: Method,
+pub(crate) struct Tool {
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) input_schema: Map<String, Value>,
+    pub(crate) method: Method,
     path: String,
     path_parameters: Vec<String>,
     query_parameters: Vec<String>,
@@ -74,6 +78,7 @@ pub struct Tool {
     /// Response JSON members whose values carry base64-encoded bytes.
     pub(crate) binary_members: Vec<String>,
     destructive: bool,
+    open_world: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -90,7 +95,7 @@ impl Catalog {
     /// # Errors
     ///
     /// Returns an error if `document` is invalid JSON, `check` is missing,
-    /// no operations carry [`TAG`], or a tagged operation uses an unsupported
+    /// no operations carry the `mcp` tag, or a tagged operation uses an unsupported
     /// shape.
     pub fn from_openapi(document: &str, check: &str) -> Result<Self, CatalogError> {
         Self::parse_openapi(document, CheckSource::OperationId(check))
@@ -103,7 +108,7 @@ impl Catalog {
     /// # Errors
     ///
     /// Returns an error if `document` is invalid JSON, `check_path` is not a
-    /// valid non-templated URI path, no operations carry [`TAG`], or a tagged
+    /// valid non-templated URI path, no operations carry the `mcp` tag, or a tagged
     /// operation uses an unsupported shape.
     pub fn from_openapi_with_check_path(
         document: &str,
@@ -143,6 +148,17 @@ impl Catalog {
                 .get("parameters")
                 .and_then(Value::as_array)
                 .is_some_and(|params| !params.is_empty());
+            for method in ["head", "options", "trace"] {
+                if item
+                    .get(method)
+                    .is_some_and(|operation| is_tagged(operation, TAG))
+                {
+                    return Err(CatalogError::Unsupported {
+                        operation: format!("{method} {path}"),
+                        reason: "its method is not one a tool can call".to_owned(),
+                    });
+                }
+            }
             for method in METHODS {
                 let Some(operation) = item.get(method) else {
                     continue;
@@ -186,6 +202,12 @@ impl Catalog {
             return Err(CatalogError::Empty);
         }
         tools.sort_by(|a, b| a.name.cmp(&b.name));
+        if let Some([same, _]) = tools.array_windows().find(|[a, b]| a.name == b.name) {
+            return Err(CatalogError::Unsupported {
+                operation: same.name.clone(),
+                reason: "another operation has the same operationId".to_owned(),
+            });
+        }
 
         Ok(Self {
             instructions: document
@@ -199,34 +221,38 @@ impl Catalog {
         })
     }
 
-    #[must_use]
-    pub fn tools(&self) -> &[Tool] {
+    /// The tools' names, in order.
+    pub fn tool_names(&self) -> impl Iterator<Item = &str> {
+        self.tools.iter().map(|tool| tool.name.as_str())
+    }
+
+    pub(crate) fn tools(&self) -> &[Tool] {
         &self.tools
     }
 
-    #[must_use]
-    pub fn get(&self, name: &str) -> Option<&Tool> {
+    pub(crate) fn get(&self, name: &str) -> Option<&Tool> {
         self.tools.iter().find(|tool| tool.name == name)
     }
 }
 
 impl Tool {
     /// Whether the underlying HTTP operation only reads state.
-    #[must_use]
-    pub fn read_only(&self) -> bool {
+    pub(crate) fn read_only(&self) -> bool {
         self.method == Method::GET
     }
 
-    /// Whether the operation deletes or merges records (`DELETE` or
-    /// [`DESTRUCTIVE`]).
-    #[must_use]
-    pub fn destructive(&self) -> bool {
+    /// Whether the operation may remove or overwrite something.
+    pub(crate) fn destructive(&self) -> bool {
         self.destructive
     }
 
+    /// Whether the operation reaches past the API ([`OPEN_WORLD`]).
+    pub(crate) fn open_world(&self) -> bool {
+        self.open_world
+    }
+
     /// Whether repeating the operation leaves the same state.
-    #[must_use]
-    pub fn idempotent(&self) -> bool {
+    pub(crate) fn idempotent(&self) -> bool {
         self.method.is_idempotent()
     }
 
@@ -238,11 +264,7 @@ impl Tool {
     /// Returns a human-readable message for the caller when an argument is
     /// unknown, missing, or has the wrong scalar type for a path or query
     /// parameter.
-    ///
-    /// # Panics
-    ///
-    /// Never: a `serde_json::Map` always serializes to JSON.
-    pub fn request(
+    pub(crate) fn request(
         &self,
         arguments: &Map<String, Value>,
         authorization: HeaderValue,
@@ -371,10 +393,12 @@ fn parse_inputs(operation: &Value, schemas: &Map<String, Value>) -> Result<Parse
             "query" => query_parameters.push(member.to_owned()),
             other => return Err(format!("`{member}` is a {other} parameter")),
         }
-        let mut schema = parameter
+        let schema = parameter
             .get("schema")
-            .cloned()
-            .unwrap_or(Value::Object(Map::new()));
+            .ok_or_else(|| format!("`{member}` has no schema"))?;
+        plain(parameter, location, schema, schemas)
+            .map_err(|reason| format!("`{member}` {reason}"))?;
+        let mut schema = schema.clone();
         if let (Some(text), Some(object)) = (parameter.get("description"), schema.as_object_mut()) {
             object.insert("description".to_owned(), text.clone());
         }
@@ -398,6 +422,12 @@ fn parse_inputs(operation: &Value, schemas: &Map<String, Value>) -> Result<Parse
             .ok_or_else(|| "its body has no schema".to_owned())?;
         let resolved = resolve(schema, schemas)
             .ok_or_else(|| "its body schema reference is missing".to_owned())?;
+        if ["allOf", "oneOf", "anyOf"]
+            .iter()
+            .any(|key| resolved.get(key).is_some())
+        {
+            return Err("its body is composed of several schemas".to_owned());
+        }
         let members = resolved
             .get("properties")
             .and_then(Value::as_object)
@@ -435,6 +465,85 @@ fn parse_inputs(operation: &Value, schemas: &Map<String, Value>) -> Result<Parse
     })
 }
 
+/// Refuses a parameter that is not sent the way `Tool::request` sends one: a value
+/// in the path, and in the query a value or one pair for each of a list.
+fn plain(
+    parameter: &Value,
+    location: &str,
+    schema: &Value,
+    schemas: &Map<String, Value>,
+) -> Result<(), String> {
+    let style = parameter.get("style").and_then(Value::as_str);
+    let usual = if location == "path" { "simple" } else { "form" };
+    if style.is_some_and(|style| style != usual) {
+        return Err(format!("is not in the `{usual}` style"));
+    }
+    let shape = Shape::of(schema, schemas)?;
+    if shape.kinds.contains("object") {
+        return Err("is an object".to_owned());
+    }
+    if !shape.kinds.contains("array") {
+        return Ok(());
+    }
+    if location == "path" {
+        return Err("is a list in the path".to_owned());
+    }
+    if parameter.get("explode") == Some(&Value::Bool(false)) {
+        return Err("is a list sent as one value".to_owned());
+    }
+    for items in shape.items {
+        let kinds = Shape::of(items, schemas)?.kinds;
+        if kinds.contains("object") || kinds.contains("array") {
+            return Err("is a list of more than plain values".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// What a parameter's schema says of its value, through references and `allOf`.
+#[derive(Default)]
+struct Shape<'a> {
+    kinds: BTreeSet<&'a str>,
+    items: Vec<&'a Value>,
+}
+
+impl<'a> Shape<'a> {
+    fn of(schema: &'a Value, schemas: &'a Map<String, Value>) -> Result<Self, String> {
+        let mut shape = Self::default();
+        let mut open = vec![schema];
+        let mut followed = BTreeSet::new();
+        while let Some(schema) = open.pop() {
+            if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+                if followed.insert(reference) {
+                    open.push(resolve(schema, schemas).ok_or("refers to a missing schema")?);
+                }
+                continue;
+            }
+            if schema.get("oneOf").is_some() || schema.get("anyOf").is_some() {
+                return Err("is one of several shapes".to_owned());
+            }
+            match schema.get("type") {
+                Some(Value::String(kind)) => {
+                    shape.kinds.insert(kind);
+                }
+                Some(Value::Array(kinds)) => {
+                    shape.kinds.extend(kinds.iter().filter_map(Value::as_str));
+                }
+                _ => {}
+            }
+            shape.items.extend(schema.get("items"));
+            open.extend(
+                schema
+                    .get("allOf")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        Ok(shape)
+    }
+}
+
 fn build_tool(
     path: &str,
     method: &str,
@@ -467,7 +576,8 @@ fn build_tool(
         .to_uppercase()
         .parse()
         .expect("METHODS contains only valid HTTP methods");
-    let destructive = method == Method::DELETE || tags.contains(&DESTRUCTIVE);
+    let destructive = matches!(method, Method::DELETE | Method::PUT | Method::PATCH)
+        || tags.contains(&DESTRUCTIVE);
     if destructive && method == Method::GET {
         return Err(refuse(format!(
             "it is a GET operation carrying `{DESTRUCTIVE}`"
@@ -515,6 +625,7 @@ fn build_tool(
         body_members: inputs.body_members,
         binary_members,
         destructive,
+        open_world: tags.contains(&OPEN_WORLD),
     })
 }
 
@@ -794,6 +905,153 @@ mod tests {
             Catalog::from_openapi(&doc_with_operation("/things", "get", &untagged), "WhoAmI"),
             Err(CatalogError::Empty)
         ));
+    }
+
+    #[test]
+    fn refuses_a_parameter_it_would_not_send_as_declared() {
+        let list = json!({ "type": "array", "items": { "type": "string" } });
+        let object = json!({ "type": "object" });
+        let text = json!({ "type": "string" });
+        for (parameter, accepted) in [
+            (json!({ "in": "query", "schema": list }), true),
+            (
+                json!({ "in": "query", "schema": text, "explode": false }),
+                true,
+            ),
+            (
+                json!({ "in": "query", "schema": list, "style": "form", "explode": true }),
+                true,
+            ),
+            (
+                json!({ "in": "query", "schema": list, "explode": false }),
+                false,
+            ),
+            (
+                json!({ "in": "query", "schema": list, "style": "pipeDelimited" }),
+                false,
+            ),
+            (json!({ "in": "query", "schema": object }), false),
+            (
+                json!({ "in": "query", "content": { "application/json": {} } }),
+                false,
+            ),
+            (
+                json!({ "in": "query", "schema": { "$ref": "#/components/schemas/Gone" } }),
+                false,
+            ),
+            (
+                json!({ "in": "query", "schema": { "allOf": [text], "default": "a" } }),
+                true,
+            ),
+            (
+                json!({ "in": "query", "schema": { "allOf": [object] } }),
+                false,
+            ),
+            (
+                json!({ "in": "query", "schema": { "oneOf": [text, list] } }),
+                false,
+            ),
+            (
+                json!({ "in": "query", "schema": { "type": ["array", "null"], "items": text }, "explode": false }),
+                false,
+            ),
+            (
+                json!({ "in": "query", "schema": { "type": "array", "items": object } }),
+                false,
+            ),
+        ] {
+            let mut parameter = parameter;
+            parameter["name"] = "filter".into();
+            let operation = json!({
+                "operationId": "ReadThing",
+                "description": "Reads.",
+                "tags": ["mcp"],
+                "parameters": [parameter]
+            });
+            let built =
+                Catalog::from_openapi(&doc_with_operation("/things", "get", &operation), "WhoAmI");
+            assert_eq!(built.is_ok(), accepted, "{operation}: {built:?}");
+        }
+    }
+
+    #[test]
+    fn follows_references_and_refuses_a_composed_body() {
+        let document = |parameter: Value, body: Value| {
+            json!({
+                "components": { "schemas": {
+                    "Alias": { "$ref": "#/components/schemas/Names" },
+                    "Names": { "type": "array", "items": { "type": "string" } }
+                } },
+                "paths": {
+                    "/things": { "post": {
+                        "operationId": "MakeThing",
+                        "description": "Makes.",
+                        "tags": ["mcp"],
+                        "parameters": [parameter],
+                        "requestBody": { "content": { "application/json": { "schema": body } } }
+                    } },
+                    "/me": { "get": { "operationId": "WhoAmI", "description": "Who." } }
+                }
+            })
+            .to_string()
+        };
+        let alias = |explode: bool| {
+            json!({
+                "name": "names", "in": "query", "explode": explode,
+                "schema": { "$ref": "#/components/schemas/Alias" }
+            })
+        };
+        let plain = json!({ "type": "object", "properties": { "size": { "type": "integer" } } });
+        assert!(Catalog::from_openapi(&document(alias(true), plain.clone()), "WhoAmI").is_ok());
+        assert!(Catalog::from_openapi(&document(alias(false), plain.clone()), "WhoAmI").is_err());
+        let mut composed = plain;
+        composed["allOf"] = json!([{ "required": ["color"] }]);
+        assert!(Catalog::from_openapi(&document(alias(true), composed), "WhoAmI").is_err());
+    }
+
+    #[test]
+    fn refuses_a_method_no_tool_calls_and_two_operations_of_one_name() {
+        let operation =
+            json!({ "operationId": "ReadThing", "description": "Reads.", "tags": ["mcp"] });
+        assert!(matches!(
+            Catalog::from_openapi(&doc_with_operation("/things", "head", &operation), "WhoAmI"),
+            Err(CatalogError::Unsupported { .. })
+        ));
+        let twice = json!({
+            "paths": {
+                "/things": { "get": operation },
+                "/others": { "get": operation },
+                "/me": { "get": { "operationId": "WhoAmI", "description": "Who." } }
+            }
+        });
+        assert!(matches!(
+            Catalog::from_openapi(&twice.to_string(), "WhoAmI"),
+            Err(CatalogError::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn what_overwrites_is_destructive_and_what_reaches_out_says_so() {
+        for (method, tags, destructive, open_world) in [
+            ("get", json!(["mcp"]), false, false),
+            ("post", json!(["mcp"]), false, false),
+            ("post", json!(["mcp", "mcp-destructive"]), true, false),
+            ("post", json!(["mcp", "mcp-open-world"]), false, true),
+            ("put", json!(["mcp"]), true, false),
+            ("patch", json!(["mcp"]), true, false),
+            ("delete", json!(["mcp"]), true, false),
+        ] {
+            let operation = json!({ "operationId": "Act", "description": "Acts.", "tags": tags });
+            let catalog =
+                Catalog::from_openapi(&doc_with_operation("/things", method, &operation), "WhoAmI")
+                    .unwrap();
+            let tool = catalog.get("Act").unwrap();
+            assert_eq!(
+                (tool.destructive(), tool.open_world()),
+                (destructive, open_world),
+                "{method} {tags}"
+            );
+        }
     }
 
     #[test]
