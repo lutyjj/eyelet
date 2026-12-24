@@ -11,31 +11,12 @@ use crate::Auth;
 use crate::accounts::Account;
 use crate::sessions::CookieKind;
 
-/// How the caller proved their identity on this request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Credential {
-    /// Browser session cookie.
-    Session,
-    /// Personal access token sent as `Authorization: Bearer <secret>`.
-    Token {
-        read_only: bool,
-        scopes: Vec<String>,
-    },
-}
-
 /// Who sent a request, in its extensions behind [`Auth::layer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caller {
     pub account: Account,
-    pub credential: Credential,
-}
-
-impl Caller {
-    /// Returns `true` when the request authenticated with a browser session cookie.
-    #[must_use]
-    pub fn is_session(&self) -> bool {
-        self.credential == Credential::Session
-    }
+    /// Whether a browser's session proved it, and not a token.
+    pub(crate) by_session: bool,
 }
 
 /// Why a request is refused.
@@ -140,10 +121,7 @@ pub(crate) async fn authenticate(
         }
         return Ok(Caller {
             account: grant.account,
-            credential: Credential::Token {
-                read_only: grant.read_only,
-                scopes: grant.scopes,
-            },
+            by_session: false,
         });
     }
 
@@ -159,7 +137,7 @@ pub(crate) async fn authenticate(
         })?;
     Ok(Caller {
         account,
-        credential: Credential::Session,
+        by_session: true,
     })
 }
 

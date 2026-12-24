@@ -41,7 +41,7 @@ use url::Url;
 
 pub use accounts::Account;
 pub use clock::{Clock, SystemClock};
-pub use middleware::{Caller, Credential, RequireAuth};
+pub use middleware::{Caller, RequireAuth};
 pub use oidc::OidcSettings;
 
 use accounts::Accounts;

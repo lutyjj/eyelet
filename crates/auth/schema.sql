@@ -47,8 +47,6 @@ CREATE TABLE access_tokens (
     token_hash BLOB NOT NULL UNIQUE,
     -- 1 when the token may only read: GET and HEAD.
     read_only INTEGER NOT NULL DEFAULT 0,
-    -- Names the app gives meaning to, separated by spaces.
-    scopes TEXT,
     created_at INTEGER NOT NULL,
     -- The last request that used it; NULL until one did.
     last_used_at INTEGER

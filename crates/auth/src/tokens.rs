@@ -21,8 +21,6 @@ pub struct Token {
     pub id: i64,
     pub name: String,
     pub read_only: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub scopes: Vec<String>,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
 }
@@ -32,7 +30,6 @@ pub struct Token {
 pub struct Grant {
     pub account: Account,
     pub read_only: bool,
-    pub scopes: Vec<String>,
 }
 
 /// SQLite-backed personal access token store.
@@ -59,22 +56,18 @@ impl Tokens {
         account_id: i64,
         name: &str,
         read_only: bool,
-        scopes: &[String],
     ) -> Result<(Token, String), sqlx::Error> {
         let secret = keys::new_token();
         let token_hash = keys::token_hash(&secret);
         let now = self.clock.now();
-        let normalized = normalize_scopes(scopes);
-        let scopes_text = (!normalized.is_empty()).then(|| normalized.join(" "));
         let id: i64 = sqlx::query_scalar(
-            "INSERT INTO access_tokens (account_id, name, token_hash, read_only, scopes, created_at)
-             VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+            "INSERT INTO access_tokens (account_id, name, token_hash, read_only, created_at)
+             VALUES (?, ?, ?, ?, ?) RETURNING id",
         )
         .bind(account_id)
         .bind(name)
         .bind(&token_hash)
         .bind(i64::from(read_only))
-        .bind(scopes_text.as_deref())
         .bind(now)
         .fetch_one(&self.pool)
         .await?;
@@ -88,7 +81,6 @@ impl Tokens {
             id,
             name: name.to_owned(),
             read_only,
-            scopes: normalized,
             created_at: now,
             last_used_at: None,
         };
@@ -102,7 +94,7 @@ impl Tokens {
     /// Returns an error when SQLite fails.
     pub async fn list(&self, account_id: i64) -> Result<Vec<Token>, sqlx::Error> {
         let rows = sqlx::query(
-            "SELECT id, name, read_only, scopes, created_at, last_used_at
+            "SELECT id, name, read_only, created_at, last_used_at
              FROM access_tokens WHERE account_id = ? ORDER BY created_at DESC, id DESC",
         )
         .bind(account_id)
@@ -114,7 +106,6 @@ impl Tokens {
                 id: row.get("id"),
                 name: row.get("name"),
                 read_only: row.get::<i64, _>("read_only") != 0,
-                scopes: parse_scopes(row.get::<Option<String>, _>("scopes").as_deref()),
                 created_at: row.get("created_at"),
                 last_used_at: row.get("last_used_at"),
             })
@@ -150,7 +141,7 @@ impl Tokens {
         let now = self.clock.now();
         let row = sqlx::query(
             "SELECT accounts.id, accounts.name, accounts.username, accounts.administrator,
-                    access_tokens.read_only, access_tokens.scopes, access_tokens.last_used_at
+                    access_tokens.read_only, access_tokens.last_used_at
              FROM access_tokens JOIN accounts ON accounts.id = access_tokens.account_id
              WHERE access_tokens.token_hash = ?",
         )
@@ -175,22 +166,6 @@ impl Tokens {
         Ok(Some(Grant {
             account: account_from_row(&row),
             read_only: row.get::<i64, _>("read_only") != 0,
-            scopes: parse_scopes(row.get::<Option<String>, _>("scopes").as_deref()),
         }))
     }
-}
-
-fn normalize_scopes(scopes: &[String]) -> Vec<String> {
-    scopes
-        .iter()
-        .flat_map(|s| s.split_whitespace())
-        .map(str::to_owned)
-        .collect()
-}
-
-fn parse_scopes(raw: Option<&str>) -> Vec<String> {
-    raw.unwrap_or_default()
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect()
 }

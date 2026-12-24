@@ -28,7 +28,6 @@ async fn setup() -> (Router, Arc<ManualClock>) {
                 Json(json!({
                     "accountId": caller.account.id,
                     "administrator": caller.account.administrator,
-                    "isSession": caller.is_session(),
                 }))
             })
             .post(|Extension(caller): Extension<Caller>| async move {
@@ -143,7 +142,6 @@ async fn first_account_password_sign_in_sessions_and_expiry() {
     let (status, _, ping) = send(&app, "GET", "/api/ping", Some(&session), None, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(ping["administrator"], true);
-    assert_eq!(ping["isSession"], true);
 
     // Sign out invalidates the session.
     let (status, headers, _) =
@@ -190,7 +188,7 @@ async fn first_account_password_sign_in_sessions_and_expiry() {
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn personal_access_tokens_scopes_and_precedence() {
+async fn personal_access_tokens_and_precedence() {
     let (app, _) = setup().await;
 
     let (_, headers, _) = send(
@@ -223,9 +221,8 @@ async fn personal_access_tokens_scopes_and_precedence() {
     let ro_id = ro["token"]["id"].as_i64().unwrap();
 
     // Read-only token reads /api/ping and /auth/account, but is forbidden on writes.
-    let (status, _, ping) = send(&app, "GET", "/api/ping", None, Some(&ro_secret), None).await;
+    let (status, _, _) = send(&app, "GET", "/api/ping", None, Some(&ro_secret), None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(ping["isSession"], false);
 
     let (status, _, _) = send(&app, "POST", "/api/ping", None, Some(&ro_secret), None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -302,25 +299,11 @@ async fn personal_access_tokens_scopes_and_precedence() {
         r#"Bearer error="invalid_token""#
     );
 
-    // Scopes are normalized consistently across create, list, and grant.
-    let (status, _, scoped) = send(
-        &app,
-        "POST",
-        "/auth/tokens",
-        Some(&session),
-        None,
-        Some(json!({ "name": "Scoped", "scopes": ["  a b ", "", "c"] })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{scoped}");
-    assert_eq!(scoped["token"]["scopes"], json!(["a", "b", "c"]));
-
-    // List tokens returns all three without secrets, and revoke invalidates the token.
+    // The list has both, and revoking a token ends it.
     let (status, _, list) = send(&app, "GET", "/auth/tokens", Some(&session), None, None).await;
     assert_eq!(status, StatusCode::OK);
     let tokens = list["tokens"].as_array().unwrap();
-    assert_eq!(tokens.len(), 3);
-    assert_eq!(tokens[0]["scopes"], json!(["a", "b", "c"]));
+    assert_eq!(tokens.len(), 2);
 
     let (status, _, _) = send(
         &app,

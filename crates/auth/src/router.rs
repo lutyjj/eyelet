@@ -94,8 +94,6 @@ struct CreateTokenRequest {
     name: String,
     #[serde(default)]
     read_only: bool,
-    #[serde(default)]
-    scopes: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -146,7 +144,7 @@ fn valid_username(username: &str) -> bool {
 }
 
 fn require_session_credential(caller: &Caller, action: &str) -> Result<(), Response> {
-    if caller.is_session() {
+    if caller.by_session {
         Ok(())
     } else {
         Err(json_error(
@@ -366,7 +364,7 @@ async fn sign_out(State(auth): State<Auth>, headers: HeaderMap) -> Response {
         Ok(caller) => caller,
         Err(error) => return error.to_response(axum::body::Body::from),
     };
-    if !caller.is_session() {
+    if !caller.by_session {
         return json_error(
             StatusCode::FORBIDDEN,
             "A token has no session to end. Revoke the token instead.",
@@ -431,7 +429,7 @@ async fn create_token(
     }
     let (token, secret) = match auth
         .tokens()
-        .create(caller.account.id, name, input.read_only, &input.scopes)
+        .create(caller.account.id, name, input.read_only)
         .await
     {
         Ok(created) => created,
