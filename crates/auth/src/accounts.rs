@@ -92,6 +92,7 @@ impl Accounts {
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
+        tracing::info!(account = id, administrator = true, "account created");
         Ok(Some(Account {
             id,
             name: name.to_owned(),
@@ -175,6 +176,7 @@ impl Accounts {
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
+        tracing::info!(account = id, administrator = !has_any, "account created");
         Ok(Account {
             id,
             name: name.to_owned(),

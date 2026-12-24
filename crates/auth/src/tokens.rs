@@ -78,6 +78,12 @@ impl Tokens {
         .bind(now)
         .fetch_one(&self.pool)
         .await?;
+        tracing::info!(
+            account = account_id,
+            token = id,
+            read_only,
+            "access token created"
+        );
         let token = Token {
             id,
             name: name.to_owned(),
@@ -126,7 +132,11 @@ impl Tokens {
             .bind(account_id)
             .execute(&self.pool)
             .await?;
-        Ok(result.rows_affected() == 1)
+        let revoked = result.rows_affected() == 1;
+        if revoked {
+            tracing::info!(account = account_id, token = id, "access token revoked");
+        }
+        Ok(revoked)
     }
 
     /// Resolves a bearer secret into its [`Grant`], and notes its use when the last
