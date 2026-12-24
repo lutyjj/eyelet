@@ -18,6 +18,10 @@ updates:
     groups:
       cargo:
         patterns: ["*"]
+    ignore:
+      # Follows the release openidconnect uses.
+      - dependency-name: rsa
+        versions: [">=0.10"]
   - package-ecosystem: nix
     directory: /
     schedule:
