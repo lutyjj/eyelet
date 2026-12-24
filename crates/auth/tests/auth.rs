@@ -1,4 +1,4 @@
-//! End-to-end tests for `loom-auth`'s router, middleware, sessions, and PATs.
+//! End-to-end tests for `eyelet-auth`'s router, middleware, sessions, and PATs.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -7,10 +7,10 @@ use axum::extract::Extension;
 use axum::routing::get;
 use axum::{Json, Router};
 use bytes::Bytes;
+use eyelet_auth::clock::Clock;
+use eyelet_auth::{Auth, Caller, Config, DEFAULT_SESSION_SECONDS};
 use http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
-use loom_auth::clock::Clock;
-use loom_auth::{Auth, Caller, Config, DEFAULT_SESSION_SECONDS};
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use tower::ServiceExt;
@@ -366,7 +366,7 @@ async fn config_rejects_invalid_combinations() {
 
 #[tokio::test]
 async fn debug_formatting_redacts_secrets() {
-    let settings = loom_auth::OidcSettings {
+    let settings = eyelet_auth::OidcSettings {
         issuer: "https://id.example.test".to_owned(),
         client_id: "demo".to_owned(),
         client_secret: "super-secret-oidc-key".to_owned(),
@@ -376,7 +376,7 @@ async fn debug_formatting_redacts_secrets() {
     assert!(!rendered.contains("super-secret-oidc-key"), "{rendered}");
     assert!(rendered.contains("[redacted]"), "{rendered}");
 
-    let cred = loom_auth::Credential::Session("raw-session-token-123".to_owned());
+    let cred = eyelet_auth::Credential::Session("raw-session-token-123".to_owned());
     let rendered = format!("{cred:?}");
     assert!(!rendered.contains("raw-session-token-123"), "{rendered}");
     assert!(rendered.contains("[redacted]"), "{rendered}");

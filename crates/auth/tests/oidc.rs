@@ -10,9 +10,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
+use eyelet_auth::clock::Clock;
+use eyelet_auth::{Auth, Config, FLOW_SECONDS, OidcSettings};
 use http::{HeaderMap, StatusCode, header};
-use loom_auth::clock::Clock;
-use loom_auth::{Auth, Config, FLOW_SECONDS, OidcSettings};
 use openidconnect::core::{
     CoreIdToken, CoreIdTokenClaims, CoreIdTokenFields, CoreJsonWebKeySet, CoreJwsSigningAlgorithm,
     CoreProviderMetadata, CoreResponseType, CoreRsaPrivateSigningKey, CoreSubjectIdentifierType,
@@ -30,8 +30,8 @@ use serde_json::Value;
 use sqlx::SqlitePool;
 use tokio::net::TcpListener;
 
-const CLIENT_ID: &str = "loom-test";
-const CLIENT_SECRET: &str = "loom-test-secret";
+const CLIENT_ID: &str = "eyelet-test";
+const CLIENT_SECRET: &str = "eyelet-test-secret";
 
 static RSA_PEM: LazyLock<String> = LazyLock::new(|| {
     rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)

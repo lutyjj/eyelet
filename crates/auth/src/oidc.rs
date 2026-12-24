@@ -126,7 +126,7 @@ impl Oidc {
             .map_err(|error| format!("the OIDC callback URL is not a URL: {error}"))?;
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
-            .user_agent(format!("{app_name}/loom-auth"))
+            .user_agent(format!("{app_name}/eyelet-auth"))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| format!("could not build OIDC HTTP client: {error}"))?;

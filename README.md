@@ -1,13 +1,13 @@
-# loom
+# eyelet
 
 Shared server libraries for Smithy-backed Rust applications.
 
 ## Crates
 
-- `loom-mcp` (`crates/mcp`): stateless Streamable HTTP MCP endpoint derived from an OpenAPI document and dispatched in-process to a Tower service.
-- `loom-auth` (`crates/auth`): drop-in SQLite authentication, OIDC, personal access tokens, Tower middleware (`RequireAuthLayer`), and `/auth/*` HTTP router.
+- `eyelet-mcp` (`crates/mcp`): stateless Streamable HTTP MCP endpoint derived from an OpenAPI document and dispatched in-process to a Tower service.
+- `eyelet-auth` (`crates/auth`): drop-in SQLite authentication, OIDC, personal access tokens, Tower middleware (`RequireAuthLayer`), and `/auth/*` HTTP router.
 
-## `loom-auth` HTTP routes
+## `eyelet-auth` HTTP routes
 
 The router serves JSON under `Config::mount_prefix` (`/auth` by default), which must be the path the app mounts it at. A handler's failure answers its status with `{ "message": string }`; a request axum cannot parse, such as a malformed body, answers its plain-text rejection. Times are Unix seconds.
 

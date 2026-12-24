@@ -62,7 +62,7 @@
             ];
           };
           commonArgs = {
-            pname = "loom";
+            pname = "eyelet";
             version = "0.2.0";
             strictDeps = true;
             inherit src;

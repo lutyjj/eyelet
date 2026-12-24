@@ -127,7 +127,7 @@ fn forwarded_https(headers: &HeaderMap) -> bool {
         .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
 }
 
-/// Cookie kind owned by `loom-auth`.
+/// Cookie kind owned by `eyelet-auth`.
 #[derive(Debug, Clone, Copy)]
 pub enum CookieKind {
     Session,

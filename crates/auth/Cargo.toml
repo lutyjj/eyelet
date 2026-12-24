@@ -1,5 +1,5 @@
 [package]
-name = "loom-auth"
+name = "eyelet-auth"
 description = "Drop-in SQLite authentication, OIDC, personal access tokens, Tower middleware, and /auth HTTP router."
 version.workspace = true
 edition.workspace = true

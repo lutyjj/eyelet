@@ -1,5 +1,5 @@
 [package]
-name = "loom-mcp"
+name = "eyelet-mcp"
 description = "A stateless Streamable HTTP MCP endpoint derived from an OpenAPI document and dispatched in-process to a Tower service."
 version.workspace = true
 edition.workspace = true
