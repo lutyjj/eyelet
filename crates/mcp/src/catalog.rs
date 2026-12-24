@@ -23,8 +23,8 @@ const WITHOUT: &str = "mcp-without:";
 /// Any `DELETE`, `PUT` or `PATCH` is, since it removes or overwrites something.
 const DESTRUCTIVE: &str = "mcp-destructive";
 
-/// Tag that marks an operation whose work reaches past the API, such as one that
-/// fetches an address its caller names.
+/// Tag that marks an operation that reaches hosts its input chooses, such as one
+/// that fetches an address.
 const OPEN_WORLD: &str = "mcp-open-world";
 
 const SCHEMAS: &str = "#/components/schemas/";
@@ -246,7 +246,7 @@ impl Tool {
         self.destructive
     }
 
-    /// Whether the operation reaches past the API ([`OPEN_WORLD`]).
+    /// Whether the operation reaches hosts its input chooses ([`OPEN_WORLD`]).
     pub(crate) fn open_world(&self) -> bool {
         self.open_world
     }

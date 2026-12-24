@@ -63,7 +63,7 @@ Tags on an OpenAPI operation decide what an agent sees:
 |---|---|
 | `mcp` | The operation is a tool: its ID, its description, and its path, query and JSON body members as one input |
 | `mcp-destructive` | Clients are told that a `POST` may remove or overwrite something, as they are for every `DELETE`, `PUT` and `PATCH` |
-| `mcp-open-world` | Clients are told that the tool reaches past the API, such as to an address it is given |
+| `mcp-open-world` | Clients are told that the tool reaches hosts its input chooses, not only the ones the app always uses |
 | `mcp-without:<member>` | The tool leaves out this optional input |
 
 An operation a tool cannot carry whole, such as one with a header parameter or a list sent as one value, is an error when the server starts. An image in an answer reaches the agent as one: a whole `image/*` answer, or a PNG, JPEG or GIF in a JSON member of `format: byte`.
