@@ -1,0 +1,39 @@
+name: Release Please
+
+# Each time Check passes on a push to main, Release Please refreshes the release
+# pull request it keeps from the Conventional Commits since the last release.
+# The one for the merge of that pull request also tags vX.Y.Z on it and publishes
+# the release, which is what apps depend on. Runs go one at a time, so two never
+# release the same merge.
+on:
+  workflow_run:
+    workflows: [Check]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: release-please
+  # None of the waiting runs is dropped, or the one that tags could be.
+  queue: max
+
+jobs:
+  release-please:
+    # A passing Check of a push to this repository's main, never of a pull
+    # request, whose branch may also be named main.
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # writes the release branch, the tag and the release
+      issues: write # labels the release pull request
+      pull-requests: write # opens and updates the release pull request
+    steps:
+      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          # Release Please would tag a merged release whichever commit's Check
+          # passed, so any other commit's leaves the tagging alone.
+          skip-github-release: "${{ !startsWith(github.event.workflow_run.head_commit.message, 'chore: release ') }}"

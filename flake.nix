@@ -1,5 +1,5 @@
 {
-  description = "Shared MCP and auth libraries for Smithy-backed Rust apps";
+  description = "Sign-in and an MCP endpoint for small Rust servers";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -12,100 +12,87 @@
 
   outputs =
     {
-      self,
       nixpkgs,
       rust-overlay,
       crane,
+      ...
     }:
     let
       inherit (nixpkgs) lib;
-      systems = [
-        "x86_64-linux"
-        "aarch64-darwin"
-      ];
-      forAllSystems =
+      forSystems =
         f:
-        lib.genAttrs systems (
-          system:
-          let
-            pkgs = nixpkgs.legacyPackages.${system}.extend rust-overlay.overlays.default;
-            toolchain = pkgs.rust-bin.stable."1.99.1".minimal.override {
-              extensions = [
-                "clippy"
-                "rustfmt"
-                "rust-src"
-              ];
-            };
-            craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
-          in
-          f {
-            inherit
-              pkgs
-              toolchain
-              craneLib
-              ;
-          }
-        );
+        lib.genAttrs [
+          "x86_64-linux"
+          "aarch64-linux"
+          "aarch64-darwin"
+        ] (system: f (nixpkgs.legacyPackages.${system}.extend rust-overlay.overlays.default));
+      toolchain =
+        pkgs:
+        pkgs.rust-bin.stable."1.99.1".minimal.override {
+          extensions = [
+            "clippy"
+            "rustfmt"
+            "rust-src"
+          ];
+        };
     in
     {
-      checks = forAllSystems (
-        { pkgs, craneLib, ... }:
+      # tests runs every test and the examples in the documentation; doc refuses
+      # a broken link in it.
+      checks = forSystems (
+        pkgs:
         let
-          fs = lib.fileset;
-          src = fs.toSource {
-            root = ./.;
-            fileset = fs.unions [
-              ./Cargo.toml
-              ./Cargo.lock
-              ./clippy.toml
-              ./crates
-            ];
-          };
+          craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
           commonArgs = {
             pname = "eyelet";
-            version = "0.2.0";
+            inherit ((lib.importTOML ./Cargo.toml).workspace.package) version;
             strictDeps = true;
-            inherit src;
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [
+                ./Cargo.toml
+                ./Cargo.lock
+                ./clippy.toml
+                ./crates
+              ];
+            };
             nativeBuildInputs = [ pkgs.pkg-config ];
             buildInputs = [ pkgs.sqlite ];
             env.LIBSQLITE3_SYS_USE_PKG_CONFIG = "1";
           };
-          cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+          shared = commonArgs // {
+            cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+            doInstallCargoArtifacts = false;
+          };
         in
         {
-          tests = craneLib.cargoTest (
-            commonArgs
-            // {
-              inherit cargoArtifacts;
-              doInstallCargoArtifacts = false;
-            }
-          );
+          tests = craneLib.cargoTest shared;
           clippy = craneLib.cargoClippy (
-            commonArgs
+            shared // { cargoClippyExtraArgs = "--all-targets -- --deny warnings"; }
+          );
+          doc = craneLib.cargoDoc (
+            shared
             // {
-              inherit cargoArtifacts;
-              cargoClippyExtraArgs = "--all-targets -- --deny warnings";
-              doInstallCargoArtifacts = false;
+              cargoDocExtraArgs = "--no-deps";
+              env = commonArgs.env // {
+                RUSTDOCFLAGS = "--deny warnings";
+              };
             }
           );
           fmt = craneLib.cargoFmt {
             inherit (commonArgs) pname version src;
-            doInstallCargoArtifacts = false;
           };
         }
       );
 
-      devShells = forAllSystems (
-        { pkgs, toolchain, ... }:
-        {
-          default = pkgs.mkShell {
-            packages = [
-              toolchain
-              pkgs.pkg-config
-              pkgs.sqlite
-            ];
-          };
-        }
-      );
+      devShells = forSystems (pkgs: {
+        default = pkgs.mkShell {
+          packages = [
+            (toolchain pkgs)
+            pkgs.pkg-config
+            pkgs.sqlite
+          ];
+        };
+      });
     };
 }
