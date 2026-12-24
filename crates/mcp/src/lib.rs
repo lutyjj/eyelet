@@ -17,7 +17,7 @@
 //!     .route("/items/{id}", get(|| async { "..." }));
 //! // `GetMe` answers 2xx for exactly the credentials the API accepts.
 //! let catalog = Catalog::from_openapi(openapi, "GetMe")?;
-//! let calls = Api::from_body_service(api.clone(), Body::from);
+//! let calls = Api::new(api.clone(), Body::from);
 //! let mcp = Endpoint::builder(catalog, calls, "demo", "1.0.0").build();
 //! Ok(api.route_service("/mcp", mcp))
 //! # }
@@ -58,21 +58,9 @@ type Boxed = BoxCloneService<Request<Bytes>, Response<Bytes>, Infallible>;
 pub struct Api(Arc<Mutex<Boxed>>);
 
 impl Api {
-    /// Wraps an infallible Tower service that already speaks `Bytes` bodies.
-    pub fn new<S>(service: S) -> Self
-    where
-        S: Service<Request<Bytes>, Response = Response<Bytes>, Error = Infallible>
-            + Clone
-            + Send
-            + 'static,
-        S::Future: Send + 'static,
-    {
-        Self(Arc::new(Mutex::new(BoxCloneService::new(service))))
-    }
-
-    /// Adapts an infallible Tower service with arbitrary HTTP request and
-    /// response body types for in-process MCP dispatch.
-    pub fn from_body_service<S, ReqB, RespB, F>(service: S, wrap_body: F) -> Self
+    /// Wraps the service that serves the API; `wrap_body` makes its request body
+    /// of a tool call's bytes.
+    pub fn new<S, ReqB, RespB, F>(service: S, wrap_body: F) -> Self
     where
         S: Service<Request<ReqB>, Response = Response<RespB>, Error = Infallible>
             + Clone
@@ -85,7 +73,7 @@ impl Api {
         RespB::Error: Display,
         F: Fn(Bytes) -> ReqB + Clone + Send + 'static,
     {
-        Self::new(service_fn(move |request: Request<Bytes>| {
+        let whole = service_fn(move |request: Request<Bytes>| {
             let service = service.clone();
             let wrap_body = wrap_body.clone();
             async move {
@@ -102,7 +90,8 @@ impl Api {
                     }
                 })
             }
-        }))
+        });
+        Self(Arc::new(Mutex::new(BoxCloneService::new(whole))))
     }
 
     async fn call(&self, request: Request<Bytes>) -> Response<Bytes> {
@@ -313,7 +302,7 @@ mod tests {
     }
 
     fn stub_api(reject_status: StatusCode) -> Api {
-        Api::new(service_fn(move |request: Request<Bytes>| async move {
+        let api = service_fn(move |request: Request<Bytes>| async move {
             assert!(
                 !request.headers().contains_key(header::COOKIE),
                 "cookies must never be forwarded to the API"
@@ -346,7 +335,10 @@ mod tests {
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(body)
                 .unwrap())
-        }))
+        });
+        Api::new(api.map_response(|answer| answer.map(Full::new)), |body| {
+            body
+        })
     }
 
     fn fixture(catalog: Catalog, reject_status: StatusCode) -> EndpointBuilder {
@@ -494,9 +486,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn builder_options_and_from_body_service_work_including_body_errors() {
+    async fn builder_options_work_and_an_unreadable_answer_is_an_error() {
         let catalog = Catalog::from_openapi(&fixture_openapi(), "GetMe").unwrap();
-        let api = Api::from_body_service(
+        let api = Api::new(
             service_fn(|request: Request<Full<Bytes>>| async move {
                 if request.uri().path() == "/fail-body" {
                     return Ok::<_, Infallible>(Response::new(BoxBody::new(FailingBody)));
