@@ -34,6 +34,6 @@ Tests own their clock and their OIDC provider. Assert what an app or a client se
 
 ## Commits and releases
 
-Commits are `type(scope): imperative subject`, with `auth` or `mcp` as the scope where one crate changes. Release Please keeps a pull request open from the `feat`, `fix`, `perf` and breaking commits since the last release: before 1.0, a breaking change bumps the minor version and anything else the patch version. Merging it, with a rebase, tags `vX.Y.Z` once Check passes on that merge. If it fails there, re-run it once it can pass; until the tag exists, no other release pull request opens. `CHANGELOG.md` is its own; nobody edits it by hand.
+Commits are `type(scope): imperative subject`, with `auth` or `mcp` as the scope where one crate changes. Release Please keeps a pull request open from the `feat`, `fix`, `perf` and breaking commits since the last release: before 1.0, a breaking change bumps the minor version and anything else the patch version. Merging it, with a rebase, tags `vX.Y.Z` once Check passes on that merge. Until the tag exists, no other release pull request opens. If Check fails there, re-run it; if it cannot pass, tag a later commit by hand and take the `autorelease: pending` label off the merged pull request. `CHANGELOG.md` is its own; nobody edits it by hand.
 
 Prose states what is true now: no em dashes, attribution trailers, filler or change history.

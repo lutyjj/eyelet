@@ -500,7 +500,8 @@ fn plain(
     Ok(())
 }
 
-/// What a parameter's schema says of its value, through references and `allOf`.
+/// What a parameter's schema says its value may be, through references and
+/// compositions.
 #[derive(Default)]
 struct Shape<'a> {
     kinds: BTreeSet<&'a str>,
@@ -519,9 +520,6 @@ impl<'a> Shape<'a> {
                 }
                 continue;
             }
-            if schema.get("oneOf").is_some() || schema.get("anyOf").is_some() {
-                return Err("is one of several shapes".to_owned());
-            }
             match schema.get("type") {
                 Some(Value::String(kind)) => {
                     shape.kinds.insert(kind);
@@ -532,13 +530,19 @@ impl<'a> Shape<'a> {
                 _ => {}
             }
             shape.items.extend(schema.get("items"));
-            open.extend(
-                schema
-                    .get("allOf")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten(),
-            );
+            // An object may be told by its members alone.
+            if schema.get("properties").is_some() {
+                shape.kinds.insert("object");
+            }
+            for composition in ["allOf", "oneOf", "anyOf"] {
+                open.extend(
+                    schema
+                        .get(composition)
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten(),
+                );
+            }
         }
         Ok(shape)
     }
@@ -949,6 +953,18 @@ mod tests {
             ),
             (
                 json!({ "in": "query", "schema": { "oneOf": [text, list] } }),
+                true,
+            ),
+            (
+                json!({ "in": "query", "schema": { "anyOf": [text, { "type": "null" }] } }),
+                true,
+            ),
+            (
+                json!({ "in": "query", "schema": { "anyOf": [object, { "type": "null" }] } }),
+                false,
+            ),
+            (
+                json!({ "in": "query", "schema": { "properties": { "a": text } } }),
                 false,
             ),
             (
