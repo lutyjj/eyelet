@@ -337,6 +337,26 @@ async fn personal_access_tokens_scopes_and_precedence() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
+/// A misspelled limit must not make a token without it.
+#[tokio::test]
+async fn a_token_request_with_an_unknown_field_is_refused() {
+    let (app, _) = setup().await;
+    let first = json!({ "name": "Ada", "username": "ada", "password": "correct horse battery" });
+    let (_, headers, _) = send(&app, "POST", "/auth/first-account", None, None, Some(first)).await;
+    let session = cookie_pair(&headers);
+    let token = json!({ "name": "Reader", "readonly": true });
+    let (status, _, _) = send(
+        &app,
+        "POST",
+        "/auth/tokens",
+        Some(&session),
+        None,
+        Some(token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
 #[tokio::test]
 async fn config_rejects_invalid_combinations() {
     let pool = database().await;

@@ -34,7 +34,7 @@ Copy [`schema.sql`](crates/auth/schema.sql) into a migration of the app's own. T
 | `POST /sign-out` | | `204` |
 | `GET /account` | | `{ account }`, or `401` |
 | `GET /tokens` | | `{ tokens: [{ id, name, readOnly, scopes?, createdAt, lastUsedAt }] }` |
-| `POST /tokens` | `{ name, readOnly?, scopes? }` | `201 { token, secret }` |
+| `POST /tokens` | `{ name, readOnly?, scopes? }` | `201 { token, secret }`, or `422` for any other field |
 | `DELETE /tokens/{id}` | | `204`, or `404` |
 
 An `account` is `{ id, name, username?, administrator }`; the first one is the administrator. A token acts as its account, but cannot list, create or revoke tokens or sign out (`403`). The app gives scopes their meaning, which must only narrow what a token does, since an account gives its tokens any scope it likes.

@@ -86,8 +86,10 @@ struct TokensResponse {
     tokens: Vec<Token>,
 }
 
+/// An unknown field may be a limit the person meant, such as a misspelled
+/// `readOnly`, so it is refused instead of making a token without the limit.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateTokenRequest {
     name: String,
     #[serde(default)]
