@@ -38,6 +38,8 @@ pub struct Accounts {
 impl Accounts {
     #[must_use]
     pub fn new(pool: SqlitePool, clock: Arc<dyn Clock>) -> Self {
+        // Made here, or the first unknown username would take longer than a known one.
+        LazyLock::force(&UNKNOWN_USER_HASH);
         Self { pool, clock }
     }
 

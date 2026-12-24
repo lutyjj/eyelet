@@ -1,24 +1,21 @@
-//! Credential resolution and generic Tower middleware for protecting API routes.
+//! Who a request comes from, and the layer that lets no other request through.
 
-use std::convert::Infallible;
-use std::future::Future;
 use std::pin::Pin;
-use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
 use serde_json::json;
-use tower::{Layer, Service};
+use tower_http::auth::AsyncAuthorizeRequest;
 
 use crate::Auth;
 use crate::accounts::Account;
 use crate::sessions::CookieKind;
 
 /// How the caller proved their identity on this request.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Credential {
-    /// Browser session cookie (carries the raw session token for sign-out).
-    Session(String),
+    /// Browser session cookie.
+    Session,
     /// Personal access token sent as `Authorization: Bearer <secret>`.
     Token {
         read_only: bool,
@@ -26,20 +23,7 @@ pub enum Credential {
     },
 }
 
-impl std::fmt::Debug for Credential {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Session(_) => f.debug_tuple("Session").field(&"[redacted]").finish(),
-            Self::Token { read_only, scopes } => f
-                .debug_struct("Token")
-                .field("read_only", read_only)
-                .field("scopes", scopes)
-                .finish(),
-        }
-    }
-}
-
-/// Authenticated caller inserted into request extensions by [`RequireAuthLayer`].
+/// Who sent a request, in its extensions behind [`Auth::layer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caller {
     pub account: Account,
@@ -50,13 +34,13 @@ impl Caller {
     /// Returns `true` when the request authenticated with a browser session cookie.
     #[must_use]
     pub fn is_session(&self) -> bool {
-        matches!(self.credential, Credential::Session(_))
+        self.credential == Credential::Session
     }
 }
 
-/// Failure modes returned by [`Auth::authenticate`].
+/// Why a request is refused.
 #[derive(Debug, thiserror::Error)]
-pub enum AuthError {
+pub(crate) enum AuthError {
     #[error("Sign in to continue.")]
     Unauthenticated { invalid_token: bool },
     #[error("{0}")]
@@ -68,8 +52,7 @@ pub enum AuthError {
 impl AuthError {
     /// Serializes this error as an HTTP JSON response with appropriate status
     /// code and `WWW-Authenticate` header.
-    #[must_use]
-    pub fn to_response<B>(&self, wrap_body: impl FnOnce(Bytes) -> B) -> Response<B> {
+    pub(crate) fn to_response<B>(&self, wrap_body: impl FnOnce(Bytes) -> B) -> Response<B> {
         let (status, message, challenge) = match self {
             Self::Unauthenticated { invalid_token } => (
                 StatusCode::UNAUTHORIZED,
@@ -107,16 +90,29 @@ impl AuthError {
     }
 }
 
-/// Extracts a `Bearer` token from an `Authorization` header (case-insensitive
-/// scheme per RFC 9110). Returns `Some("")` if `Bearer` is present with an
-/// empty token so callers never fall back to a session cookie.
-pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
-    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    if raw.trim().eq_ignore_ascii_case("bearer") {
+/// The token of an `Authorization: Bearer` header, whose scheme has any case (RFC
+/// 9110). One that is empty or cannot be read, or a second such header, is
+/// `Some("")`, so that a request with a broken token never falls back to its
+/// session. Another scheme alone is `None`: it may be a proxy's own.
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let value = values.next()?.to_str();
+    let (Ok(value), None) = (value, values.next()) else {
         return Some("");
-    }
-    let (scheme, rest) = raw.split_once(' ')?;
-    scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
+    };
+    let value = value.trim();
+    let (scheme, token) = value.split_once([' ', '\t']).unwrap_or((value, ""));
+    scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
+}
+
+/// The value of one of this app's cookies.
+pub(crate) fn cookie(auth: &Auth, headers: &HeaderMap, kind: CookieKind) -> Option<String> {
+    let secure = auth.cookie_policy().secure(headers);
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(|raw| auth.cookie_names().read(kind, raw, secure))
 }
 
 pub(crate) async fn authenticate(
@@ -151,15 +147,9 @@ pub(crate) async fn authenticate(
         });
     }
 
-    let secure = auth.cookie_policy().secure(headers);
-    let token = headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find_map(|raw| auth.cookie_names().read(CookieKind::Session, raw, secure))
-        .ok_or(AuthError::Unauthenticated {
-            invalid_token: false,
-        })?;
+    let token = cookie(auth, headers, CookieKind::Session).ok_or(AuthError::Unauthenticated {
+        invalid_token: false,
+    })?;
     let account = auth
         .sessions()
         .account(&token)
@@ -169,95 +159,78 @@ pub(crate) async fn authenticate(
         })?;
     Ok(Caller {
         account,
-        credential: Credential::Session(token),
+        credential: Credential::Session,
     })
 }
 
-/// Tower layer that authenticates every request and inserts [`Caller`] into
-/// request extensions.
+/// Decides for [`Auth::layer`] whether a request goes on.
 #[derive(Clone)]
-pub struct RequireAuthLayer<F = fn(Bytes) -> axum::body::Body> {
+pub struct RequireAuth<F> {
     auth: Auth,
     wrap_body: F,
 }
 
-impl RequireAuthLayer<fn(Bytes) -> axum::body::Body> {
-    /// Creates a layer whose error responses use `axum::body::Body`.
-    #[must_use]
-    pub fn new(auth: Auth) -> Self {
-        Self {
-            auth,
-            wrap_body: axum::body::Body::from,
-        }
-    }
-}
-
-impl<F> RequireAuthLayer<F> {
-    /// Creates a layer whose error responses convert `Bytes` using `wrap_body`
-    /// (for example, `aws_smithy_http_server::body::boxed`).
-    #[must_use]
-    pub fn with_body<RespB>(auth: Auth, wrap_body: F) -> Self
-    where
-        F: Fn(Bytes) -> RespB + Clone,
-    {
+impl<F> RequireAuth<F> {
+    pub(crate) fn new(auth: Auth, wrap_body: F) -> Self {
         Self { auth, wrap_body }
     }
 }
 
-impl<S, F: Clone> Layer<S> for RequireAuthLayer<F> {
-    type Service = RequireAuthService<S, F>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        RequireAuthService {
-            inner,
-            auth: self.auth.clone(),
-            wrap_body: self.wrap_body.clone(),
-        }
-    }
-}
-
-/// Tower service produced by [`RequireAuthLayer`].
-#[derive(Clone)]
-pub struct RequireAuthService<S, F> {
-    inner: S,
-    auth: Auth,
-    wrap_body: F,
-}
-
-impl<S, F, ReqB, RespB> Service<Request<ReqB>> for RequireAuthService<S, F>
+impl<F, ReqB, RespB> AsyncAuthorizeRequest<ReqB> for RequireAuth<F>
 where
-    S: Service<Request<ReqB>, Response = Response<RespB>, Error = Infallible>
-        + Clone
-        + Send
-        + 'static,
-    S::Future: Send + 'static,
     F: Fn(Bytes) -> RespB + Clone + Send + 'static,
     ReqB: Send + 'static,
-    RespB: Send + 'static,
+    RespB: 'static,
 {
-    type Response = Response<RespB>;
-    type Error = Infallible;
-    type Future = Pin<Box<dyn Future<Output = Result<Response<RespB>, Infallible>> + Send>>;
+    type RequestBody = ReqB;
+    type ResponseBody = RespB;
+    type Future = Pin<Box<dyn Future<Output = Result<Request<ReqB>, Response<RespB>>> + Send>>;
 
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, mut request: Request<ReqB>) -> Self::Future {
-        // Swap `self.inner` with a fresh clone so the instance that passed
-        // `poll_ready` receives `call`, honoring Tower's readiness contract.
-        let clone = self.inner.clone();
-        let mut inner = std::mem::replace(&mut self.inner, clone);
-        let auth = self.auth.clone();
-        let wrap_body = self.wrap_body.clone();
+    fn authorize(&mut self, request: Request<ReqB>) -> Self::Future {
+        let Self { auth, wrap_body } = self.clone();
         Box::pin(async move {
-            match authenticate(&auth, request.headers(), request.method()).await {
+            let (mut parts, body) = request.into_parts();
+            match authenticate(&auth, &parts.headers, &parts.method).await {
                 Ok(caller) => {
-                    request.extensions_mut().insert(caller);
-                    inner.call(request).await
+                    parts.extensions.insert(caller);
+                    Ok(Request::from_parts(parts, body))
                 }
-                Err(error) => Ok(error.to_response(wrap_body)),
+                Err(error) => Err(error.to_response(wrap_body)),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_broken_bearer_token_is_still_one() {
+        let read = |value: &[u8]| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_bytes(value).unwrap(),
+            );
+            bearer_token(&headers).map(str::to_owned)
+        };
+        let some = |token: &str| Some(token.to_owned());
+        assert_eq!(read(b"Bearer abc"), some("abc"));
+        assert_eq!(read(b"bearer  abc "), some("abc"));
+        assert_eq!(read(b"Bearer\tabc"), some("abc"));
+        assert_eq!(read(b"Bearer"), some(""));
+        assert_eq!(read(b"Bearer \xff"), some(""));
+        assert_eq!(read(b"Basic abc"), None);
+        assert_eq!(read(b"Bearers abc"), None);
+        assert_eq!(bearer_token(&HeaderMap::new()), None);
+
+        let mut two = HeaderMap::new();
+        two.append(header::AUTHORIZATION, HeaderValue::from_static("Basic abc"));
+        two.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer abc"),
+        );
+        assert_eq!(bearer_token(&two), Some(""));
     }
 }

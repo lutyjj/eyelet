@@ -11,30 +11,20 @@ use crate::accounts::{Account, account_from_row};
 use crate::clock::Clock;
 use crate::keys;
 
-/// Default session lifetime (30 days).
-pub const DEFAULT_SESSION_SECONDS: i64 = 30 * 24 * 60 * 60;
+/// How long a browser stays signed in: 30 days.
+pub const SESSION_SECONDS: i64 = 30 * 24 * 60 * 60;
 
 /// SQLite-backed browser session store.
 #[derive(Clone)]
 pub struct Sessions {
     pool: SqlitePool,
     clock: Arc<dyn Clock>,
-    lifetime_seconds: i64,
 }
 
 impl Sessions {
     #[must_use]
-    pub fn new(pool: SqlitePool, clock: Arc<dyn Clock>, lifetime_seconds: i64) -> Self {
-        Self {
-            pool,
-            clock,
-            lifetime_seconds,
-        }
-    }
-
-    #[must_use]
-    pub fn lifetime_seconds(&self) -> i64 {
-        self.lifetime_seconds
+    pub fn new(pool: SqlitePool, clock: Arc<dyn Clock>) -> Self {
+        Self { pool, clock }
     }
 
     /// Starts a new session for `account_id` and returns its opaque secret.
@@ -46,7 +36,7 @@ impl Sessions {
         let token = keys::new_token();
         let token_hash = keys::token_hash(&token);
         let now = self.clock.now();
-        let expires_at = now + self.lifetime_seconds;
+        let expires_at = now + SESSION_SECONDS;
         sqlx::query("DELETE FROM sessions WHERE expires_at <= ?")
             .bind(now)
             .execute(&self.pool)

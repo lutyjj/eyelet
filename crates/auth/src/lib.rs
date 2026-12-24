@@ -1,32 +1,60 @@
-//! Drop-in SQLite authentication, OIDC, personal access tokens, Tower
-//! middleware, and `/auth/*` HTTP router.
+//! Sign-in for a server that keeps its data in SQLite: passwords, an OpenID
+//! Connect provider, browser sessions and personal access tokens, with the routes
+//! that serve them and a Tower layer that asks for them.
+//!
+//! ```no_run
+//! use std::sync::Arc;
+//!
+//! use axum::extract::Extension;
+//! use axum::routing::get;
+//! use axum::{Router, body::Body};
+//! use eyelet_auth::{Auth, Caller, Config, SystemClock};
+//!
+//! # fn app(pool: sqlx::SqlitePool) -> Result<Router, eyelet_auth::ConfigError> {
+//! // The pool's database holds the tables of `eyelet_auth::SCHEMA`.
+//! let auth = Auth::new(pool, Config::new("demo"), Arc::new(SystemClock))?;
+//! let api = Router::new()
+//!     .route("/hello", get(|Extension(caller): Extension<Caller>| async move {
+//!         format!("Hello, {}", caller.account.name)
+//!     }))
+//!     .layer(auth.layer(Body::from));
+//! Ok(Router::new().nest("/auth", auth.router()).nest("/api", api))
+//! # }
+//! ```
 
 mod accounts;
-pub mod clock;
-pub mod keys;
+mod attempts;
+mod clock;
+mod keys;
 mod middleware;
 mod oidc;
 mod router;
-mod schema;
 mod sessions;
 mod tokens;
 
 use std::sync::Arc;
 
 use axum::Router;
-use bytes::Bytes;
-use http::{HeaderMap, Method};
 use sqlx::SqlitePool;
+use tower_http::auth::AsyncRequireAuthorizationLayer;
 use url::Url;
 
-pub use accounts::{Account, AccountError, Accounts};
+pub use accounts::Account;
 pub use clock::{Clock, SystemClock};
-pub use middleware::{AuthError, Caller, Credential, RequireAuthLayer, RequireAuthService};
-pub use oidc::{FLOW_LIMIT, FLOW_SECONDS, Identity, Oidc, OidcError, OidcSettings, Started};
-pub use sessions::{CookieKind, CookieNames, CookiePolicy, DEFAULT_SESSION_SECONDS, Sessions};
-pub use tokens::{Grant, Token, Tokens};
+pub use middleware::{Caller, Credential, RequireAuth};
+pub use oidc::OidcSettings;
 
-/// Configuration errors returned by [`Auth::new`] or [`Config::from_env`].
+use accounts::Accounts;
+use attempts::Attempts;
+use oidc::Oidc;
+use sessions::{CookieNames, CookiePolicy, Sessions};
+use tokens::Tokens;
+
+/// The tables this crate reads and writes, as SQL that creates them. An app puts
+/// them in a migration of its own; a release that changes them says how to.
+pub const SCHEMA: &str = include_str!("../schema.sql");
+
+/// What is wrong with a [`Config`].
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("{0}")]
@@ -44,92 +72,28 @@ pub struct Config {
     pub public_url: Option<String>,
     /// URL path prefix where [`Auth::router`] is mounted (default `"/auth"`).
     pub mount_prefix: String,
-    /// Path the browser is redirected to after OIDC sign-in (default `"/"`).
-    pub landing_path: String,
     /// Whether local password sign-in and first-account creation are enabled.
     pub password_sign_in: bool,
     /// Optional OpenID Connect provider settings.
     pub oidc: Option<OidcSettings>,
-    /// Browser session lifetime in seconds (default 30 days).
-    pub session_seconds: i64,
 }
 
 impl Config {
-    /// Creates a default configuration for `app_name` (password sign-in on,
-    /// mounted at `/auth`, landing at `/`, 30-day sessions).
+    /// Password sign-in alone, mounted at `/auth`.
     #[must_use]
     pub fn new(app_name: impl Into<String>) -> Self {
         Self {
             app_name: app_name.into(),
             public_url: None,
             mount_prefix: "/auth".to_owned(),
-            landing_path: "/".to_owned(),
             password_sign_in: true,
             oidc: None,
-            session_seconds: DEFAULT_SESSION_SECONDS,
         }
     }
-
-    /// Reads configuration from environment variables prefixed with `env_prefix`:
-    /// - `{PREFIX}_URL`
-    /// - `{PREFIX}_PASSWORD_SIGN_IN` (default `true`)
-    /// - `{PREFIX}_OIDC_ISSUER`
-    /// - `{PREFIX}_OIDC_CLIENT_ID`
-    /// - `{PREFIX}_OIDC_CLIENT_SECRET`
-    /// - `{PREFIX}_OIDC_NAME` (default `"Single sign-on"`)
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if OIDC settings are partially configured or if a
-    /// boolean variable cannot be parsed.
-    pub fn from_env(env_prefix: &str, app_name: impl Into<String>) -> Result<Self, ConfigError> {
-        let mut config = Self::new(app_name);
-        config.public_url = env_non_empty(&format!("{env_prefix}_URL"));
-        if let Some(raw) = env_non_empty(&format!("{env_prefix}_PASSWORD_SIGN_IN")) {
-            config.password_sign_in = match raw.to_ascii_lowercase().as_str() {
-                "true" | "1" => true,
-                "false" | "0" => false,
-                _ => {
-                    return Err(ConfigError::Invalid(format!(
-                        "{env_prefix}_PASSWORD_SIGN_IN must be true or false"
-                    )));
-                }
-            };
-        }
-        let issuer = env_non_empty(&format!("{env_prefix}_OIDC_ISSUER"));
-        let client_id = env_non_empty(&format!("{env_prefix}_OIDC_CLIENT_ID"));
-        let client_secret = env_non_empty(&format!("{env_prefix}_OIDC_CLIENT_SECRET"));
-        let name = env_non_empty(&format!("{env_prefix}_OIDC_NAME"))
-            .unwrap_or_else(|| "Single sign-on".to_owned());
-        match (issuer, client_id, client_secret) {
-            (Some(issuer), Some(client_id), Some(client_secret)) => {
-                config.oidc = Some(OidcSettings {
-                    issuer,
-                    client_id,
-                    client_secret,
-                    name,
-                });
-            }
-            (None, None, None) => {}
-            _ => {
-                return Err(ConfigError::Invalid(format!(
-                    "set {env_prefix}_OIDC_ISSUER, {env_prefix}_OIDC_CLIENT_ID, and \
-                     {env_prefix}_OIDC_CLIENT_SECRET together"
-                )));
-            }
-        }
-        Ok(config)
-    }
-}
-
-fn env_non_empty(key: &str) -> Option<String> {
-    std::env::var(key)
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
 }
 
 struct Inner {
+    attempts: Attempts,
     accounts: Accounts,
     sessions: Sessions,
     tokens: Tokens,
@@ -137,7 +101,6 @@ struct Inner {
     cookie_policy: CookiePolicy,
     cookie_names: CookieNames,
     password_sign_in: bool,
-    landing_path: String,
 }
 
 /// Shared, cheaply cloneable authentication handle owning SQLite stores, OIDC,
@@ -146,15 +109,6 @@ struct Inner {
 pub struct Auth(Arc<Inner>);
 
 impl Auth {
-    /// Creates the auth SQLite tables and indexes if they do not exist.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if SQLite rejects the schema statements.
-    pub async fn migrate(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-        schema::migrate(pool).await
-    }
-
     /// Constructs [`Auth`] from a SQLite pool, configuration, and clock.
     ///
     /// # Errors
@@ -181,19 +135,7 @@ impl Auth {
                 "disabling password sign-in requires OIDC configuration".to_owned(),
             ));
         }
-        if config.session_seconds <= 0 {
-            return Err(ConfigError::Invalid(
-                "session_seconds must be positive".to_owned(),
-            ));
-        }
         let mount_prefix = normalize_mount_prefix(&config.mount_prefix)?;
-        if !config.landing_path.starts_with('/')
-            || http::HeaderValue::from_str(&config.landing_path).is_err()
-        {
-            return Err(ConfigError::Invalid(
-                "landing_path must start with `/` and be a valid header value".to_owned(),
-            ));
-        }
         let public_url_is_https = match config.public_url.as_deref() {
             Some(raw) => {
                 let parsed = Url::parse(raw).map_err(|error| {
@@ -236,9 +178,10 @@ impl Auth {
             None => None,
         };
         let accounts = Accounts::new(pool.clone(), Arc::clone(&clock));
-        let sessions = Sessions::new(pool.clone(), Arc::clone(&clock), config.session_seconds);
+        let sessions = Sessions::new(pool.clone(), Arc::clone(&clock));
         let tokens = Tokens::new(pool, clock);
         Ok(Self(Arc::new(Inner {
+            attempts: Attempts::new(),
             accounts,
             sessions,
             tokens,
@@ -246,83 +189,51 @@ impl Auth {
             cookie_policy: CookiePolicy::new(public_url_is_https),
             cookie_names,
             password_sign_in: config.password_sign_in,
-            landing_path: config.landing_path,
         })))
     }
 
-    #[must_use]
-    pub fn accounts(&self) -> &Accounts {
+    fn attempts(&self) -> &Attempts {
+        &self.0.attempts
+    }
+
+    fn accounts(&self) -> &Accounts {
         &self.0.accounts
     }
 
-    #[must_use]
-    pub fn sessions(&self) -> &Sessions {
+    fn sessions(&self) -> &Sessions {
         &self.0.sessions
     }
 
-    #[must_use]
-    pub fn tokens(&self) -> &Tokens {
+    fn tokens(&self) -> &Tokens {
         &self.0.tokens
     }
 
-    #[must_use]
-    pub fn oidc(&self) -> Option<&Oidc> {
+    fn oidc(&self) -> Option<&Oidc> {
         self.0.oidc.as_ref()
     }
 
-    #[must_use]
-    pub fn cookie_policy(&self) -> CookiePolicy {
+    fn cookie_policy(&self) -> CookiePolicy {
         self.0.cookie_policy
     }
 
-    #[must_use]
-    pub fn cookie_names(&self) -> &CookieNames {
+    fn cookie_names(&self) -> &CookieNames {
         &self.0.cookie_names
     }
 
-    #[must_use]
-    pub fn password_sign_in(&self) -> bool {
+    fn password_sign_in(&self) -> bool {
         self.0.password_sign_in
     }
 
+    /// A Tower layer that answers a request without a good credential itself, and
+    /// hands any other on with its [`Caller`] in the request's extensions.
+    /// `wrap_body` makes the app's response body of the refusal's bytes, such as
+    /// `axum::body::Body::from`.
     #[must_use]
-    pub fn landing_path(&self) -> &str {
-        &self.0.landing_path
+    pub fn layer<F>(&self, wrap_body: F) -> AsyncRequireAuthorizationLayer<RequireAuth<F>> {
+        AsyncRequireAuthorizationLayer::new(RequireAuth::new(self.clone(), wrap_body))
     }
 
-    /// Authenticates one HTTP request from its headers and method.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AuthError::Unauthenticated`], [`AuthError::Forbidden`], or
-    /// [`AuthError::Storage`].
-    pub async fn authenticate(
-        &self,
-        headers: &HeaderMap,
-        method: &Method,
-    ) -> Result<Caller, AuthError> {
-        middleware::authenticate(self, headers, method).await
-    }
-
-    /// Returns a Tower layer that enforces authentication and inserts
-    /// [`Caller`] into request extensions, encoding rejections as
-    /// `axum::body::Body`.
-    #[must_use]
-    pub fn layer(&self) -> RequireAuthLayer {
-        RequireAuthLayer::new(self.clone())
-    }
-
-    /// Returns a Tower layer that enforces authentication with a custom
-    /// response body adapter (for example `aws_smithy_http_server::body::boxed`).
-    #[must_use]
-    pub fn layer_with_body<RespB, F>(&self, wrap_body: F) -> RequireAuthLayer<F>
-    where
-        F: Fn(Bytes) -> RespB + Clone,
-    {
-        RequireAuthLayer::with_body(self.clone(), wrap_body)
-    }
-
-    /// Returns a drop-in `axum::Router` serving all `/auth/*` endpoints.
+    /// The routes, for the app to nest under [`Config::mount_prefix`].
     pub fn router(&self) -> Router {
         router::router(self.clone())
     }

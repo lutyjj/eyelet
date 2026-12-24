@@ -1,4 +1,6 @@
-//! Drop-in `axum::Router` implementing `/auth/*` endpoints.
+//! The routes that sign people in and keep their tokens.
+
+use std::ops::RangeInclusive;
 
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
@@ -10,10 +12,15 @@ use serde_json::json;
 
 use crate::Auth;
 use crate::accounts::Account;
-use crate::middleware::{Caller, Credential, authenticate};
+use crate::middleware::{Caller, authenticate, cookie};
 use crate::oidc::OidcError;
-use crate::sessions::CookieKind;
+use crate::sessions::{CookieKind, SESSION_SECONDS};
 use crate::tokens::Token;
+
+/// Where a browser goes once the provider sent it back.
+const LANDING: &str = "/";
+/// Characters a password may have.
+const PASSWORD_LENGTH: RangeInclusive<usize> = 10..=256;
 
 /// Builds the drop-in auth HTTP router. Mount this under your configured
 /// `mount_prefix` (default `/auth`).
@@ -186,7 +193,7 @@ async fn create_first_account(
             "Username must be 2 to 64 lowercase letters, digits, dots, underscores, or dashes.",
         );
     }
-    if !(10..=256).contains(&input.password.chars().count()) {
+    if !PASSWORD_LENGTH.contains(&input.password.chars().count()) {
         return json_error(
             StatusCode::BAD_REQUEST,
             "Password must be between 10 and 256 characters.",
@@ -211,12 +218,9 @@ async fn create_first_account(
         Err(error) => return internal_error(&error),
     };
     let secure = auth.cookie_policy().secure(&headers);
-    let cookie = auth.cookie_names().set(
-        CookieKind::Session,
-        token,
-        auth.sessions().lifetime_seconds(),
-        secure,
-    );
+    let cookie = auth
+        .cookie_names()
+        .set(CookieKind::Session, token, SESSION_SECONDS, secure);
     let mut response = (StatusCode::CREATED, Json(AccountResponse { account })).into_response();
     set_cookie_header(&mut response, &cookie);
     response
@@ -227,11 +231,25 @@ async fn sign_in(
     headers: HeaderMap,
     Json(input): Json<SignInRequest>,
 ) -> Response {
-    if !auth.password_sign_in() {
+    // No account has such a username or password, so neither costs a hash.
+    if !auth.password_sign_in()
+        || !valid_username(&input.username)
+        || !PASSWORD_LENGTH.contains(&input.password.chars().count())
+    {
         return json_error(
             StatusCode::UNAUTHORIZED,
             "The username or password is wrong.",
         );
+    }
+    if let Err(wait) = auth.attempts().count(&input.username) {
+        let mut response = json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many attempts for this username. Wait a moment and try again.",
+        );
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, (wait.as_secs() + 1).into());
+        return response;
     }
     let account = match auth
         .accounts()
@@ -252,24 +270,20 @@ async fn sign_in(
         Err(error) => return internal_error(&error),
     };
     let secure = auth.cookie_policy().secure(&headers);
-    let cookie = auth.cookie_names().set(
-        CookieKind::Session,
-        token,
-        auth.sessions().lifetime_seconds(),
-        secure,
-    );
+    let cookie = auth
+        .cookie_names()
+        .set(CookieKind::Session, token, SESSION_SECONDS, secure);
     let mut response = Json(AccountResponse { account }).into_response();
     set_cookie_header(&mut response, &cookie);
     response
 }
 
-fn oidc_failure_location(landing: &str, error: &OidcError) -> String {
+fn oidc_failure_location(error: &OidcError) -> String {
     let reason = match error {
         OidcError::Refused => "refused",
         OidcError::Unavailable | OidcError::Storage(_) => "unavailable",
     };
-    let separator = if landing.contains('?') { '&' } else { '?' };
-    format!("{landing}{separator}signInError={reason}")
+    format!("{LANDING}?signInError={reason}")
 }
 
 async fn start_oidc(State(auth): State<Auth>, headers: HeaderMap) -> Response {
@@ -285,7 +299,7 @@ async fn start_oidc(State(auth): State<Auth>, headers: HeaderMap) -> Response {
         }
         Err(error) => {
             tracing::warn!(%error, "OIDC sign-in could not start");
-            redirect(&oidc_failure_location(auth.landing_path(), &error))
+            redirect(&oidc_failure_location(&error))
         }
     }
 }
@@ -299,7 +313,7 @@ async fn complete_oidc(
     let clear_flow = auth.cookie_names().clear(CookieKind::OidcFlow, secure);
     let fail = |error: OidcError| {
         tracing::warn!(%error, "OIDC sign-in failed");
-        let mut response = redirect(&oidc_failure_location(auth.landing_path(), &error));
+        let mut response = redirect(&oidc_failure_location(&error));
         set_cookie_header(&mut response, &clear_flow);
         response
     };
@@ -307,11 +321,7 @@ async fn complete_oidc(
     let Some(oidc) = auth.oidc() else {
         return fail(OidcError::Refused);
     };
-    let binding = headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find_map(|raw| auth.cookie_names().read(CookieKind::OidcFlow, raw, secure));
+    let binding = cookie(&auth, &headers, CookieKind::OidcFlow);
     let (Some(code), Some(state), Some(binding), None) =
         (query.code, query.state, binding, query.error)
     else {
@@ -340,13 +350,10 @@ async fn complete_oidc(
             return fail(OidcError::Unavailable);
         }
     };
-    let session_cookie = auth.cookie_names().set(
-        CookieKind::Session,
-        token,
-        auth.sessions().lifetime_seconds(),
-        secure,
-    );
-    let mut response = redirect(auth.landing_path());
+    let session_cookie =
+        auth.cookie_names()
+            .set(CookieKind::Session, token, SESSION_SECONDS, secure);
+    let mut response = redirect(LANDING);
     set_cookie_header(&mut response, &clear_flow);
     set_cookie_header(&mut response, &session_cookie);
     response
@@ -357,13 +364,15 @@ async fn sign_out(State(auth): State<Auth>, headers: HeaderMap) -> Response {
         Ok(caller) => caller,
         Err(error) => return error.to_response(axum::body::Body::from),
     };
-    let Credential::Session(token) = caller.credential else {
+    if !caller.is_session() {
         return json_error(
             StatusCode::FORBIDDEN,
             "A token has no session to end. Revoke the token instead.",
         );
-    };
-    if let Err(error) = auth.sessions().end(&token).await {
+    }
+    if let Some(token) = cookie(&auth, &headers, CookieKind::Session)
+        && let Err(error) = auth.sessions().end(&token).await
+    {
         return internal_error(&error);
     }
     let secure = auth.cookie_policy().secure(&headers);

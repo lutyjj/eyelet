@@ -20,10 +20,11 @@ use crate::keys;
 use crate::sessions::{CookieKind, CookieNames};
 
 /// How long a browser has to finish an OIDC sign-in (10 minutes).
-pub const FLOW_SECONDS: i64 = 10 * 60;
+const FLOW_SECONDS: i64 = 10 * 60;
 
-/// Maximum pending OIDC flows retained in SQLite; oldest rows are evicted.
-pub const FLOW_LIMIT: i64 = 64;
+/// Sign-ins that may be under way at once. One more drops the oldest, so that
+/// requests nobody finishes cannot fill the database.
+const FLOW_LIMIT: i64 = 1024;
 
 /// Deployment settings for one OpenID Connect provider.
 #[derive(Clone)]
@@ -93,8 +94,37 @@ pub struct Oidc {
     clock: Arc<dyn Clock>,
 }
 
+/// The client that reaches the provider. HTTPS trusts the host's certificate
+/// store, so a provider behind a private CA works where the host trusts it.
+/// Loading the store is the only part that can fail, as in a container without
+/// one; the app still starts, and sign-in through the provider fails until the
+/// host has a store and the app restarts. That is a workaround for reqwest, whose
+/// builder fails without a store; it can go once a client loads the store when it
+/// first needs it. The provider's redirects are the browser's to follow, never
+/// this client's.
+fn http_client(app_name: &str) -> reqwest::Client {
+    let builder = || {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .user_agent(format!("{app_name}/eyelet-auth"))
+            .redirect(reqwest::redirect::Policy::none())
+    };
+    builder().build().unwrap_or_else(|error| {
+        tracing::warn!(
+            %error,
+            "OIDC sign-in over HTTPS will fail: the host's CA certificates could not be loaded; install them and restart"
+        );
+        builder()
+            .tls_certs_only([])
+            .build()
+            .expect("a client that trusts no certificate needs no store")
+    })
+}
+
 type Pending = Pin<Box<dyn Future<Output = Result<HttpResponse, reqwest::Error>> + Send>>;
 
+/// Sends openidconnect's request. Its own `reqwest` feature brings an older
+/// reqwest, which trusts only the roots built into it.
 async fn send(http: reqwest::Client, request: HttpRequest) -> Result<HttpResponse, reqwest::Error> {
     let response = http.execute(reqwest::Request::try_from(request)?).await?;
     let status = response.status();
@@ -110,8 +140,7 @@ impl Oidc {
     ///
     /// # Errors
     ///
-    /// Returns an error if `issuer` or `callback_url` is not a valid URL, or
-    /// if the HTTP client cannot be constructed.
+    /// Returns an error if `issuer` or `callback_url` is not a valid URL.
     pub fn new(
         settings: OidcSettings,
         callback_url: &str,
@@ -124,12 +153,6 @@ impl Oidc {
             .map_err(|error| format!("the OIDC issuer is not a URL: {error}"))?;
         let redirect = RedirectUrl::new(callback_url.to_owned())
             .map_err(|error| format!("the OIDC callback URL is not a URL: {error}"))?;
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .user_agent(format!("{app_name}/eyelet-auth"))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|error| format!("could not build OIDC HTTP client: {error}"))?;
         Ok(Self {
             issuer,
             client_id: ClientId::new(settings.client_id),
@@ -137,7 +160,7 @@ impl Oidc {
             redirect,
             name: settings.name,
             cookie_names,
-            http,
+            http: http_client(app_name),
             pool,
             clock,
         })

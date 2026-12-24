@@ -10,6 +10,10 @@ use crate::accounts::{Account, account_from_row};
 use crate::clock::Clock;
 use crate::keys;
 
+/// Seconds between two notes of a token's use, so that a busy token does not
+/// take SQLite's one write lock on every request.
+const NOTED_EVERY: i64 = 60;
+
 /// A personal access token as returned to its owner (never includes the secret).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -125,7 +129,8 @@ impl Tokens {
         Ok(result.rows_affected() == 1)
     }
 
-    /// Resolves a bearer secret into its [`Grant`] and updates `last_used_at`.
+    /// Resolves a bearer secret into its [`Grant`], and notes its use when the last
+    /// one noted is [`NOTED_EVERY`] old.
     ///
     /// # Errors
     ///
@@ -134,28 +139,33 @@ impl Tokens {
         let token_hash = keys::token_hash(secret);
         let now = self.clock.now();
         let row = sqlx::query(
-            "UPDATE access_tokens SET last_used_at = ? WHERE token_hash = ?
-             RETURNING account_id, read_only, scopes",
+            "SELECT accounts.id, accounts.name, accounts.username, accounts.administrator,
+                    access_tokens.read_only, access_tokens.scopes, access_tokens.last_used_at
+             FROM access_tokens JOIN accounts ON accounts.id = access_tokens.account_id
+             WHERE access_tokens.token_hash = ?",
         )
-        .bind(now)
         .bind(&token_hash)
         .fetch_optional(&self.pool)
         .await?;
         let Some(row) = row else {
             return Ok(None);
         };
-        let account_id: i64 = row.get("account_id");
-        let read_only = row.get::<i64, _>("read_only") != 0;
-        let scopes = parse_scopes(row.get::<Option<String>, _>("scopes").as_deref());
-        let account_row =
-            sqlx::query("SELECT id, name, username, administrator FROM accounts WHERE id = ?")
-                .bind(account_id)
-                .fetch_one(&self.pool)
-                .await?;
+        let noted: Option<i64> = row.get("last_used_at");
+        if noted.is_none_or(|noted| now - noted >= NOTED_EVERY) {
+            let written =
+                sqlx::query("UPDATE access_tokens SET last_used_at = ? WHERE token_hash = ?")
+                    .bind(now)
+                    .bind(&token_hash)
+                    .execute(&self.pool)
+                    .await;
+            if let Err(error) = written {
+                tracing::warn!(%error, "a token's last use could not be noted");
+            }
+        }
         Ok(Some(Grant {
-            account: account_from_row(&account_row),
-            read_only,
-            scopes,
+            account: account_from_row(&row),
+            read_only: row.get::<i64, _>("read_only") != 0,
+            scopes: parse_scopes(row.get::<Option<String>, _>("scopes").as_deref()),
         }))
     }
 }
