@@ -547,6 +547,44 @@ mod tests {
         assert_eq!(anonymous.headers()[header::WWW_AUTHENTICATE], "Bearer");
     }
 
+    /// Clients of the protocol before 2026-07-28 send `initialize` first, and take
+    /// the instructions from its answer.
+    #[tokio::test]
+    async fn a_client_that_shakes_hands_first_is_served() {
+        let catalog = Catalog::from_openapi(&fixture_openapi(), "GetMe").unwrap();
+        let endpoint = fixture(catalog, StatusCode::UNAUTHORIZED).build();
+        let ask = |body: Value| {
+            let request = Request::post("/mcp")
+                .header(header::HOST, "example.test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "application/json, text/event-stream")
+                .header(header::AUTHORIZATION, "Bearer good-token")
+                .header("MCP-Protocol-Version", "2025-06-18")
+                .body(Full::new(Bytes::from(body.to_string())))
+                .unwrap();
+            let endpoint = endpoint.clone();
+            async move {
+                let response = endpoint.oneshot(request).await.unwrap();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                serde_json::from_slice::<Value>(&body).unwrap()
+            }
+        };
+
+        let hello = ask(
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "test", "version": "1" }
+        } }),
+        )
+        .await;
+        assert_eq!(hello["result"]["instructions"], "Test API.", "{hello}");
+        // The endpoint keeps no session, so the next request needs none.
+        let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} });
+        let listed = ask(list).await;
+        assert_eq!(listed["result"]["tools"][0]["name"], "GetItem", "{listed}");
+    }
+
     struct FailingBody;
 
     impl Body for FailingBody {
