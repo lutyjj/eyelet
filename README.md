@@ -12,8 +12,8 @@ Each works without the other, on any Tower stack: axum, or a server smithy-rs ge
 <!-- x-release-please-start-version -->
 
 ```toml
-eyelet-auth = { git = "https://github.com/lutyjj/eyelet", tag = "v0.3.0" }
-eyelet-mcp = { git = "https://github.com/lutyjj/eyelet", tag = "v0.3.0" }
+eyelet-auth = { git = "https://github.com/lutyjj/eyelet", tag = "v0.4.0" }
+eyelet-mcp = { git = "https://github.com/lutyjj/eyelet", tag = "v0.4.0" }
 ```
 
 <!-- x-release-please-end -->
